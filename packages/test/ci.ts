@@ -2,9 +2,11 @@
 // ONCE specs cannot differ by OS, GPU or window system, so one leg runs them and the others pass
 // --skip-once. timings.json balances --shard.
 
-import { spawnSync } from "node:child_process";
-import { readdirSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { appendFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
+import { createInterface } from "node:readline";
 import "./src/artifacts";
 
 export const ONCE = [
@@ -51,6 +53,9 @@ const SERIAL = new Set([
   "selection",
   "showcase-features",
   "window-controls",
+  // Measure playback against the device clock without competing hosts.
+  "media",
+  "sticker",
   // Already launches up to four hosts concurrently.
   "std",
 ]);
@@ -82,24 +87,50 @@ const selected = specs
   .sort();
 
 const defaults = ["test", "--timeout", "30000", "--max-concurrency", "4", "--timings", "timings.json"];
-function run(names: string[], options: string[] = []) {
+const summary = process.env.GITHUB_STEP_SUMMARY;
+const failed: string[] = [];
+
+async function run(names: string[], options: string[] = []) {
   if (!names.length) return;
   const files = names.map((name) => `./specs/${name}.spec.ts`);
-  const result = spawnSync(process.execPath, [...defaults, ...rest, ...options, ...files], {
+  const child = spawn(process.execPath, [...defaults, ...rest, ...options, ...files], {
     cwd: import.meta.dir,
-    stdio: "inherit",
+    stdio: ["inherit", "inherit", summary ? "pipe" : "inherit"],
     env: { ...process.env, SK_TEST_ARTIFACTS_READY: "1" },
   });
-  if (result.error) throw result.error;
-  if (result.status !== 0) process.exitCode = result.status ?? 1;
+  const failures = new Map<string, string>();
+  if (child.stderr) {
+    let file = "";
+    createInterface({ input: child.stderr }).on("line", (line) => {
+      process.stderr.write(line + "\n");
+      const text = Bun.stripANSI(line);
+      if (text.startsWith("::group::")) file = text.slice("::group::".length) + " ";
+      if (text.startsWith("::endgroup::")) file = "";
+      // Bun repeats the failures without their file names at the end of each run.
+      if (text.startsWith("(fail) ") && !failures.has(text)) failures.set(text, file + text.slice(7));
+    });
+  }
+  await once(child, "close");
+  if (child.exitCode !== 0) {
+    process.exitCode = child.exitCode ?? 1;
+    const phase = options.length ? "Parallel" : "Serial";
+    if (!failures.size) failed.push(`${phase} · bun test exited with ${child.signalCode ?? child.exitCode}`);
+    for (const test of failures.values()) failed.push(`${phase} · ${test}`);
+  }
 }
 
 if (parallel) {
-  run(
+  await run(
     selected.filter((name) => !SERIAL.has(name)),
     [parallel, "--no-isolate"],
   );
-  run(selected.filter((name) => SERIAL.has(name)));
+  await run(selected.filter((name) => SERIAL.has(name)));
 } else {
-  run(selected);
+  await run(selected);
+}
+
+if (failed.length) {
+  const report = `Failed E2E tests\n${failed.join("\n")}`;
+  console.error(`\n${report}`);
+  if (summary) appendFileSync(summary, `<pre>${Bun.escapeHTML(report)}</pre>\n`);
 }

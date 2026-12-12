@@ -55,6 +55,21 @@ async function until(what: string, ok: () => Promise<boolean>, ms = 15_000) {
   }
 }
 
+async function checkPlayback(boxes: Bounds[], minSamples: number, minColours: number) {
+  const seen = new Set<string>();
+  let samples = 0;
+  let mismatches = 0;
+  await until(`${minColours} synchronized sticker colours`, async () => {
+    const px = (await centres(boxes)).map(step);
+    samples++;
+    if (px.every((p) => p === px[0] && p !== "?")) seen.add(px[0]!);
+    else mismatches++;
+    expect(mismatches, `sticker sample ${samples}: ${px.join("")}`).toBeLessThanOrEqual(1);
+    return samples >= minSamples && seen.size >= minColours;
+  });
+  return [...seen].sort().join("");
+}
+
 test(
   "stickers load, and a missing file is an error event",
   async () => {
@@ -73,18 +88,7 @@ test.skipIf(!SCREENSHOTS)(
   async () => {
     const ids = ["#a", "#b", "#small", "#deep"];
     const boxes = await Promise.all(ids.map(box));
-    const seen = new Set<string>();
-    let agree = 0;
-    const n = 12;
-    for (let i = 0; i < n; i++) {
-      const px = (await centres(boxes)).map(step);
-      seen.add(px[0]!);
-      if (px.every((p) => p === px[0] && p !== "?")) agree++;
-      await sleep(270);
-    }
-    console.log(`[sticker] ${agree}/${n} samples agree; seen ${[...seen].join("")}`);
-    expect(agree).toBeGreaterThanOrEqual(n - 1);
-    expect([...seen].sort().join("")).toBe("bgr");
+    expect(await checkPlayback(boxes, 12, 3)).toBe("bgr");
   },
   T,
 );
@@ -117,9 +121,8 @@ test.skipIf(!SCREENSHOTS)(
   "a colour change, as a theme switch makes, re-tints the frame shown",
   async () => {
     await app.eval("document.getElementById('tint').style.color = 'rgb(0, 0, 255)'; 'ok'");
-    await sleep(300);
-    const [tint] = await centres([await box("#tint")]);
-    expect(near(tint!, [128, 128, 255])).toBe(true);
+    const tint = await box("#tint");
+    await until("the blue tint", async () => near((await centres([tint]))[0]!, [128, 128, 255]));
     await app.eval("document.getElementById('tint').style.color = 'rgb(255, 0, 0)'; 'ok'");
   },
   T,
@@ -154,17 +157,8 @@ test.skipIf(!SCREENSHOTS)(
   "a sticker in a cached subtree shows its new size's frames after a resize",
   async () => {
     await app.eval("__SK_TEST_STICKER__.state.deep = 56; 'ok'");
-    await sleep(600);
-    const deep = await box("#deep");
-    expect(Math.round(deep.w)).toBe(56);
-    const boxes = [await box("#a"), deep];
-    let agree = 0;
-    for (let i = 0; i < 6; i++) {
-      const [a, d] = (await centres(boxes)).map(step);
-      if (a === d && a !== "?") agree++;
-      await sleep(270);
-    }
-    expect(agree).toBeGreaterThanOrEqual(5);
+    await until("the resized sticker", async () => Math.round((await box("#deep")).w) === 56);
+    await checkPlayback(await Promise.all(["#a", "#deep"].map(box)), 6, 2);
   },
   T,
 );
@@ -180,10 +174,13 @@ test.skipIf(!SCREENSHOTS)(
       const ev = await events();
       return ev.includes("load:net") && ev.includes("load:net2");
     });
-    await sleep(300);
-    const [net, net2] = (await centres(await Promise.all(["#net", "#net2"].map(box)))).map(step);
-    expect(net).not.toBe("?");
-    expect(net2).toBe(net);
+    const boxes = await Promise.all(["#net", "#net2"].map(box));
+    await until("both network stickers to paint", async () => {
+      const [net, net2] = (await centres(boxes)).map(step);
+      if (net === "?" || net2 === "?") return false;
+      expect(net2).toBe(net);
+      return true;
+    });
     expect(served).toBe(1);
   },
   T,

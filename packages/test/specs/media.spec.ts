@@ -165,22 +165,22 @@ test(
       const duration = 0.12, attack = 0.008, release = 0.02;
       const playDTMF = (key) => {
         const freqs = map[key];
-        const now = ctx.currentTime;
         const oscLow = ctx.createOscillator(), oscHigh = ctx.createOscillator();
         const panLow = ctx.createStereoPanner(), panHigh = ctx.createStereoPanner();
         const gain = ctx.createGain(), filter = ctx.createBiquadFilter();
         oscLow.type = "sine"; oscHigh.type = "sine";
         oscLow.frequency.value = freqs[0]; oscHigh.frequency.value = freqs[1];
         panLow.pan.value = -0.12; panHigh.pan.value = 0.12;
-        gain.gain.setValueAtTime(0, now);
-        gain.gain.linearRampToValueAtTime(0.075, now + attack);
-        gain.gain.setValueAtTime(0.075, now + duration - release);
-        gain.gain.linearRampToValueAtTime(0, now + duration);
         filter.type = "lowpass"; filter.frequency.value = 3000; filter.Q.value = 0.7;
         oscLow.connect(panLow).connect(gain);
         oscHigh.connect(panHigh).connect(gain);
         gain.connect(filter);
         filter.connect(bus);
+        const now = ctx.currentTime;
+        gain.gain.setValueAtTime(0, now);
+        gain.gain.linearRampToValueAtTime(0.075, now + attack);
+        gain.gain.setValueAtTime(0.075, now + duration - release);
+        gain.gain.linearRampToValueAtTime(0, now + duration);
         oscLow.start(now); oscHigh.start(now);
         oscLow.stop(now + duration); oscHigh.stop(now + duration);
         starts.push(now);
