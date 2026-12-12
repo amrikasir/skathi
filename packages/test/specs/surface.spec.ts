@@ -671,6 +671,17 @@ test.skipIf(!WINDOWS)(
   T,
 );
 
+async function showForOcclusion(watched: SkApp) {
+  // An unrelated window can otherwise cover the surface again when it is restored without activation.
+  await watched.eval("__SK_WINDOW__.appWindow.alwaysOnTop = true");
+  const shown = await until(
+    () => callOn(watched, "stats", "feedback") as Promise<Stats>,
+    (s) => s.visible,
+    2_000,
+  );
+  expect(shown.visible, "The surface must be visible before covering it. Keep the display on and unlocked.").toBe(true);
+}
+
 test.skipIf(!WINDOWS)(
   "frames under a topmost window that does not take the foreground are dropped as hidden",
   async () => {
@@ -697,10 +708,6 @@ test.skipIf(!WINDOWS)(
       DestroyWindow: { args: [FFIType.u64], returns: FFIType.i32 },
       GetWindowRect: { args: [FFIType.u64, FFIType.ptr], returns: FFIType.i32 },
       GetForegroundWindow: { args: [], returns: FFIType.u64 },
-      SetWindowPos: {
-        args: [FFIType.u64, FFIType.u64, FFIType.i32, FFIType.i32, FFIType.i32, FFIType.i32, FFIType.u32],
-        returns: FFIType.i32,
-      },
     });
     // Occlusion is off in test hosts unless asked for.
     const watched = await open("surface-occlusion", { SK_OCCLUSION: "1" });
@@ -708,15 +715,7 @@ test.skipIf(!WINDOWS)(
     try {
       const ring: Producer = { name: "feedback", source: "bgra", ring: 3, on: watched };
       const hwnd = await watched.hwnd();
-      // Above the other windows, without activating it (SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE).
-      user32.symbols.SetWindowPos(hwnd, 0n, 0, 0, 0, 0, 0x13);
-      const uncovered = (
-        await until(
-          () => callOn(watched, "stats", "feedback") as Promise<Stats>,
-          (s) => s.visible,
-          2_000,
-        )
-      ).visible;
+      await showForOcclusion(watched);
       const before = await feedback(60, 600, false, undefined, ring);
       const rect = new Int32Array(4);
       user32.symbols.GetWindowRect(hwnd, ptr(rect));
@@ -747,8 +746,7 @@ test.skipIf(!WINDOWS)(
         `before the cover: ${before.presented} presented, ${before.hidden} hidden of ${before.presents}; ` +
           `covered: ${covered.presented} presented, ${covered.hidden} hidden of ${covered.presents}`,
       );
-      // A window of the desktop's that stays above the harness window leaves it covered throughout.
-      if (uncovered) expect(before.presented).toBeGreaterThan(before.presents * 0.5);
+      expect(before.presented).toBeGreaterThan(before.presents * 0.5);
       expect(covered.exactlyOnce).toBe(true);
       expect(covered.hidden).toBeGreaterThan(covered.presents * 0.8);
       expect((await callOn(watched, "stats", "feedback")) as Stats).toMatchObject({ visible: false });
@@ -787,10 +785,6 @@ test.skipIf(!WINDOWS)(
       DestroyWindow: { args: [FFIType.u64], returns: FFIType.i32 },
       GetWindowRect: { args: [FFIType.u64, FFIType.ptr], returns: FFIType.i32 },
       IsIconic: { args: [FFIType.u64], returns: FFIType.i32 },
-      SetWindowPos: {
-        args: [FFIType.u64, FFIType.u64, FFIType.i32, FFIType.i32, FFIType.i32, FFIType.i32, FFIType.u32],
-        returns: FFIType.i32,
-      },
     });
     const kernel32 = dlopen("kernel32.dll", {
       QueryPerformanceCounter: { args: [FFIType.ptr], returns: FFIType.i32 },
@@ -810,14 +804,7 @@ test.skipIf(!WINDOWS)(
     try {
       const ring: Producer = { name: "feedback", source: "bgra", ring: 3, on: watched };
       const hwnd = await watched.hwnd();
-      user32.symbols.SetWindowPos(hwnd, 0n, 0, 0, 0, 0, 0x13);
-      const shown = await until(
-        () => callOn(watched, "stats", "feedback") as Promise<Stats>,
-        (s) => s.visible,
-        2_000,
-      );
-      // A window of the desktop's that stays above the harness window leaves it covered throughout.
-      if (!shown.visible) return;
+      await showForOcclusion(watched);
       // How long after `at` frames still dropped as hidden.
       const hiddenFor = (f: Feedback, at: number) => Math.max(0, ...f.hiddenAt.map((t) => (t - at) / 1e6));
 
@@ -830,6 +817,7 @@ test.skipIf(!WINDOWS)(
           await watched.eval("__sk_window_verb('minimize'); 'ok'");
           const by = Date.now() + 10_000;
           while (user32.symbols.IsIconic(hwnd) === 0 && Date.now() < by) await Bun.sleep(20);
+          expect(user32.symbols.IsIconic(hwnd)).not.toBe(0);
           await Bun.sleep(1_000);
           restoredAt = now();
           user32.symbols.ShowWindow(hwnd, 4 /* SW_SHOWNOACTIVATE */);
@@ -863,6 +851,7 @@ test.skipIf(!WINDOWS)(
               null,
             ),
           );
+          expect(cover).not.toBe(0n);
           user32.symbols.ShowWindow(cover, 4 /* SW_SHOWNOACTIVATE */);
           await Bun.sleep(500);
           uncoveredAt = now();
