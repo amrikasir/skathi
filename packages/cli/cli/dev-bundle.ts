@@ -5,10 +5,10 @@
 
 import { spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { macInfoFor } from "./build-app";
 import type { AppConfig } from "./config";
-import { AD_HOC, codesignArgs, ICON_NAME, icnsFrom, infoPlist, plistXml } from "./macos-bundle";
+import { AD_HOC, codesignArgs, ICON_NAME, icnsFrom, infoPlist, plistXml, stageDotnetFiles } from "./macos-bundle";
 
 export interface DevBundle {
   app: string;
@@ -31,6 +31,7 @@ function writeIfChanged(path: string, body: string | Uint8Array): boolean {
 export function devBundle(options: {
   config: AppConfig;
   host: string;
+  managed?: boolean;
   /** Files the host expects beside itself, copied to Contents/Frameworks (the native inspector image). */
   frameworks?: string[];
   codesign?: string | null;
@@ -51,18 +52,22 @@ export function devBundle(options: {
   try {
     stamps = JSON.parse(readFileSync(stampsPath, "utf8")) as Record<string, string>;
   } catch {}
-  let changed = false;
   const copy = (from: string, to: string) => {
     const stamp = `${from}|${stampOf(from)}`;
-    if (existsSync(to) && stamps[to] === stamp) return;
+    if (existsSync(to) && stamps[to] === stamp) return false;
     rmSync(to, { force: true });
     copyFileSync(from, to);
     stamps[to] = stamp;
-    changed = true;
+    return true;
   };
-  copy(host, exe);
+  let changed = copy(host, exe);
+  if (options.managed) {
+    changed =
+      stageDotnetFiles({ source: dirname(host), contents, dev: true, copy, codesign: options.codesign ?? null }) ||
+      changed;
+  }
   for (const file of options.frameworks ?? []) {
-    if (existsSync(file)) copy(file, join(contents, "Frameworks", basename(file)));
+    if (existsSync(file) && copy(file, join(contents, "Frameworks", basename(file)))) changed = true;
   }
 
   let icon: ReturnType<typeof icnsFrom> | null = null;
