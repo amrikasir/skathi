@@ -3,6 +3,7 @@
 
 import { afterAll, describe, expect, test } from "bun:test";
 import { launch, LINUX } from "../src/index";
+import { collectGarbage } from "./_gc";
 
 const app = await launch({
   app: "packages/test/fixtures/fullscreen/src/main.ts",
@@ -14,7 +15,6 @@ afterAll(() => app.close());
 const T = 30_000;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const js = async <V>(src: string): Promise<V> => JSON.parse(await app.eval(`JSON.stringify(${src})`)) as V;
-const gc = () => app.send("mem", { gc: true });
 
 async function until<V>(read: () => Promise<V>, ok: (v: V) => boolean, what: string): Promise<V> {
   const deadline = Date.now() + 10_000;
@@ -27,15 +27,15 @@ async function until<V>(read: () => Promise<V>, ok: (v: V) => boolean, what: str
   return v;
 }
 
-// The conservative stack scan can keep a dead object for a collection or two.
-const collected = (...refs: string[]) =>
+const QUERIES = 32;
+const collected = (group: "unheld" | "aborted" | "once") =>
   until(
     async () => {
-      await gc();
-      return js<boolean>(refs.map((r) => `${r}.deref() === undefined`).join(" && "));
+      await collectGarbage(app);
+      return js<number>(`__mq.${group}.filter(ref => ref.deref() === undefined).length`);
     },
-    Boolean,
-    `${refs.join(", ")} to be collected`,
+    (count) => count === QUERIES,
+    `all ${QUERIES} ${group} queries to be collected`,
   );
 
 const setTheme = (theme: string) => app.eval(`__SK_WINDOW__.appWindow.theme = ${JSON.stringify(theme)}; "ok"`);
@@ -47,40 +47,44 @@ describe("matchMedia", () => {
       await setTheme("light");
       await until(() => js<boolean>(`matchMedia("(prefers-color-scheme: light)").matches`), Boolean, "light");
       await app.eval(`(() => {
-        globalThis.__mq = { seen: [], abort: new AbortController() };
-        __mq.unheld = new WeakRef(matchMedia("(prefers-color-scheme: dark)"));
-        matchMedia("(prefers-color-scheme: dark)").addEventListener("change", (e) => __mq.seen.push("listener:" + e.matches));
-        matchMedia("(prefers-color-scheme: dark)").onchange = (e) => __mq.seen.push("onchange:" + e.matches);
-        matchMedia("(prefers-color-scheme: dark)").addListener((e) => __mq.seen.push("legacy:" + e.matches));
-        const aborted = matchMedia("(prefers-color-scheme: dark)");
-        aborted.addEventListener("change", () => __mq.seen.push("aborted"), { signal: __mq.abort.signal });
-        __mq.aborted = new WeakRef(aborted);
-        const once = matchMedia("(prefers-color-scheme: dark)");
-        once.addEventListener("change", (e) => __mq.seen.push("once:" + e.matches), { once: true });
-        __mq.once = new WeakRef(once);
+        globalThis.__mq = { seen: [], abort: new AbortController(), unheld: [], aborted: [], once: [] };
+        const query = () => matchMedia("(prefers-color-scheme: dark)");
+        query().addEventListener("change", (e) => __mq.seen.push("listener:" + e.matches));
+        query().onchange = (e) => __mq.seen.push("onchange:" + e.matches);
+        query().addListener((e) => __mq.seen.push("legacy:" + e.matches));
+        for (let i = 0; i < ${QUERIES}; i++) {
+          __mq.unheld.push(new WeakRef(query()));
+          const aborted = query();
+          aborted.addEventListener("change", () => __mq.seen.push("aborted"), { signal: __mq.abort.signal });
+          __mq.aborted.push(new WeakRef(aborted));
+          const once = query();
+          once.addEventListener("change", (e) => __mq.seen.push("once:" + i + ":" + e.matches), { once: true });
+          __mq.once.push(new WeakRef(once));
+        }
         return "ok";
       })()`);
       await app.eval(`__mq.abort.abort(); "ok"`);
-      await collected("__mq.unheld", "__mq.aborted");
+      await collected("unheld");
+      await collected("aborted");
 
       await setTheme("dark");
+      const once = Array.from({ length: QUERIES }, (_, i) => `once:${i}:true`);
+      const expected = ["legacy:true", "listener:true", "onchange:true", ...once];
       const fired = await until(
         () => js<string[]>(`__mq.seen`),
-        (s) => s.length >= 4,
+        (s) => s.length >= expected.length,
         "change events",
       );
-      expect(fired.sort()).toEqual(["legacy:true", "listener:true", "once:true", "onchange:true"]);
+      expect(fired.sort()).toEqual(expected.sort());
 
-      // On the Linux runner the fired query is sometimes still referenced from the stack after ten
-      // seconds of collections, and sometimes gone at once.
-      if (!LINUX) await collected("__mq.once");
+      await collected("once");
       await setTheme("light");
       const back = await until(
         () => js<string[]>(`__mq.seen`),
-        (s) => s.length >= 7,
+        (s) => s.length >= expected.length + 3,
         "change events back",
       );
-      expect(back.slice(4).sort()).toEqual(["legacy:false", "listener:false", "onchange:false"]);
+      expect(back.slice(expected.length).sort()).toEqual(["legacy:false", "listener:false", "onchange:false"]);
       await setTheme("system");
     },
     T,
