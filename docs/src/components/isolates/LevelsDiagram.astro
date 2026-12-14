@@ -1,0 +1,250 @@
+---
+interface Props {
+  caption?: string;
+}
+
+const { caption } = Astro.props;
+
+const levels = [
+  {
+    x: 76,
+    w: 320,
+    tone: "pink",
+    title: "Low",
+    tag: '"realm"',
+    lines: ["A second global object in the app's VM.", "Same heap, same thread."],
+  },
+  {
+    x: 510,
+    w: 238,
+    tone: "lilac",
+    title: "Moderate",
+    tag: '"vm"',
+    lines: ["Its own heap and thread.", "A stuck task holds no frame."],
+  },
+  {
+    x: 900,
+    w: 248,
+    tone: "blue",
+    title: "Max",
+    tag: '"process"',
+    lines: ["Its own process.", "A crash stays in there."],
+  },
+] as const;
+
+const tagWidth = (label: string) => Math.round(label.length * 7.6 + 20);
+---
+
+<figure class="iso-levels wide">
+  <svg
+    viewBox="0 0 1200 500"
+    role="img"
+    aria-label="The three isolation levels. A Low isolate is a second global object inside the app's own VM on the UI thread. A Moderate isolate has a VM of its own on a thread of its own, inside the app's process. A Max isolate runs in a VM inside a separate helper process, reached over a private pipe. In every case the app and the isolate exchange calls and messages as copies."
+  >
+    <defs>
+      <marker id="iso-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+        <path d="M0 0 L10 5 L0 10 z" class="iso-head"></path>
+      </marker>
+      <pattern id="iso-dots" width="22" height="22" patternUnits="userSpaceOnUse">
+        <circle cx="2" cy="2" r="1" class="iso-dot"></circle>
+      </pattern>
+    </defs>
+
+    <rect x="12" y="40" width="800" height="448" rx="22" class="iso-process"></rect>
+    <rect x="12" y="40" width="800" height="448" rx="22" class="iso-process-dots"></rect>
+    <text x="34" y="26" class="iso-band">The app's process</text>
+
+    <rect x="860" y="40" width="328" height="448" rx="22" class="iso-process"></rect>
+    <rect x="860" y="40" width="328" height="448" rx="22" class="iso-process-dots"></rect>
+    <text x="882" y="26" class="iso-band">A helper process</text>
+
+    <rect x="36" y="64" width="400" height="400" rx="18" class="iso-thread"></rect>
+    <text x="416" y="448" class="iso-thread-label">The UI thread</text>
+    <rect x="470" y="64" width="318" height="400" rx="18" class="iso-thread"></rect>
+    <text x="768" y="448" class="iso-thread-label">A thread of its own</text>
+
+    <rect x="56" y="84" width="360" height="336" rx="16" class="iso-vm"></rect>
+    <text x="76" y="114" class="iso-vm-title">The app's VM</text>
+    <rect x="490" y="84" width="278" height="336" rx="16" class="iso-vm"></rect>
+    <text x="510" y="114" class="iso-vm-title">A VM of its own</text>
+    <rect x="880" y="84" width="288" height="336" rx="16" class="iso-vm"></rect>
+    <text x="900" y="114" class="iso-vm-title">A VM of its own</text>
+
+    <rect x="76" y="136" width="320" height="100" rx="14" class="iso-app"></rect>
+    <text x="96" y="170" class="iso-title">Your app</text>
+    <text x="96" y="195" class="iso-text">Its globals, its objects, the page.</text>
+    <text x="96" y="215" class="iso-text">What an isolate never touches.</text>
+
+    <path d="M236 236 V290" class="iso-line iso-flow" marker-end="url(#iso-arrow)"></path>
+    <path d="M396 186 H629 V290" class="iso-line iso-flow" marker-end="url(#iso-arrow)"></path>
+    <path d="M629 186 H1024 V290" class="iso-line iso-flow" marker-end="url(#iso-arrow)"></path>
+    <text x="512" y="174" class="iso-note">calls and messages, as copies</text>
+    <text x="836" y="174" class="iso-note">a private pipe</text>
+
+    {
+      levels.map((level) => {
+        const width = tagWidth(level.tag);
+        return (
+          <g class="iso-level" data-tone={level.tone}>
+            <rect x={level.x} y="298" width={level.w} height="106" rx="14" class="iso-level-box" />
+            <circle cx={level.x + 26} cy="330" r="7" class="iso-level-dot" />
+            <text x={level.x + 44} y="336" class="iso-title">
+              {level.title}
+            </text>
+            <rect x={level.x + level.w - width - 14} y="317" width={width} height="26" rx="13" class="iso-tag" />
+            <text x={level.x + level.w - width / 2 - 14} y="334.5" class="iso-tag-text">
+              {level.tag}
+            </text>
+            {level.lines.map((line, n) => (
+              <text x={level.x + 20} y={364 + n * 20} class="iso-text">
+                {line}
+              </text>
+            ))}
+          </g>
+        );
+      })
+    }
+  </svg>
+  {caption && <figcaption>{caption}</figcaption>}
+</figure>
+
+<style>
+  .iso-levels {
+    margin-block: 32px;
+  }
+  .iso-levels svg {
+    display: block;
+    width: 100%;
+    height: auto;
+    font-family: inherit;
+  }
+  .iso-levels figcaption {
+    margin-top: 12px;
+    color: var(--muted);
+    font-size: var(--fs-sm);
+    text-align: center;
+  }
+  .iso-levels .iso-dot {
+    fill: color-mix(in srgb, var(--muted) 22%, transparent);
+  }
+  .iso-levels .iso-process {
+    fill: color-mix(in srgb, var(--surface) 40%, transparent);
+    stroke: var(--border-strong);
+    stroke-width: 1.2;
+    stroke-dasharray: 5 6;
+  }
+  .iso-levels .iso-process-dots {
+    fill: url(#iso-dots);
+    stroke: none;
+  }
+  .iso-levels .iso-thread {
+    fill: color-mix(in srgb, var(--surface) 55%, transparent);
+    stroke: var(--border);
+    stroke-width: 1.2;
+  }
+  .iso-levels .iso-vm {
+    fill: var(--surface);
+    stroke: var(--border-strong);
+    stroke-width: 1.2;
+  }
+  .iso-levels .iso-app {
+    fill: color-mix(in srgb, var(--muted) 10%, var(--surface));
+    stroke: var(--border-strong);
+    stroke-width: 1.4;
+  }
+  .iso-level {
+    --tone: var(--candy-pink);
+  }
+  .iso-level[data-tone="lilac"] {
+    --tone: var(--candy-lilac);
+  }
+  .iso-level[data-tone="blue"] {
+    --tone: var(--candy-blue);
+  }
+  .iso-levels .iso-level-box {
+    fill: color-mix(in srgb, var(--tone) 10%, var(--surface));
+    stroke: var(--tone);
+    stroke-width: 1.8;
+  }
+  .iso-levels .iso-level-dot {
+    fill: var(--tone);
+  }
+  .iso-levels .iso-tag {
+    fill: color-mix(in srgb, var(--tone) 16%, transparent);
+    stroke: color-mix(in srgb, var(--tone) 55%, transparent);
+    stroke-width: 1;
+  }
+  .iso-levels text {
+    fill: var(--text);
+  }
+  .iso-levels .iso-tag-text {
+    font-family: var(--font-code);
+    font-size: 12.5px;
+    font-weight: 600;
+    text-anchor: middle;
+  }
+  .iso-levels .iso-band {
+    fill: var(--muted);
+    font-size: 13.5px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+  }
+  .iso-levels .iso-thread-label {
+    fill: var(--muted);
+    font-size: 13px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    text-anchor: end;
+    text-transform: uppercase;
+  }
+  .iso-levels .iso-vm-title {
+    fill: var(--muted);
+    font-size: 14px;
+    font-weight: 700;
+  }
+  .iso-levels .iso-title {
+    font-size: 17.5px;
+    font-weight: 700;
+  }
+  .iso-levels .iso-text {
+    fill: var(--body, var(--text));
+    font-size: 14px;
+  }
+  .iso-levels .iso-note {
+    fill: var(--muted);
+    font-size: 12.5px;
+    text-anchor: middle;
+  }
+  .iso-levels .iso-line {
+    fill: none;
+    stroke: var(--muted);
+    stroke-width: 1.5;
+  }
+  .iso-levels .iso-flow {
+    stroke: var(--candy-lilac);
+    stroke-dasharray: 4 5;
+    animation: iso-flow 1.1s linear infinite;
+  }
+  .iso-levels .iso-head {
+    fill: var(--muted);
+  }
+  @keyframes iso-flow {
+    to {
+      stroke-dashoffset: -18;
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .iso-levels .iso-flow {
+      animation: none;
+    }
+  }
+  @media (max-width: 720px) {
+    .iso-levels {
+      overflow-x: auto;
+    }
+    .iso-levels svg {
+      min-width: 860px;
+    }
+  }
+</style>

@@ -1,0 +1,106 @@
+---
+import Icon from "../Icon.astro";
+
+const uses = [
+  { icon: "plug", tone: "pink", title: "Extensions", text: "Plugins other people write for your app." },
+  { icon: "code", tone: "lilac", title: "User scripts", text: "Macros, formulas, automation rules, a snippet box." },
+  {
+    icon: "sparkle",
+    tone: "blue",
+    title: "Generated code",
+    text: "What a model wrote, with a time limit and no network.",
+  },
+  {
+    icon: "package",
+    tone: "yellow",
+    title: "A library on a leash",
+    text: "One folder and one host, not the whole app.",
+  },
+  {
+    icon: "layers",
+    tone: "pink",
+    title: "Separate sessions",
+    text: "Two accounts of one service, each with its own cookies.",
+  },
+  {
+    icon: "alert",
+    tone: "lilac",
+    title: "Risky work",
+    text: "A hostile file parsed in a process whose crash is not yours.",
+  },
+] as const;
+---
+
+<div class="iso-uses" role="list" aria-label="What isolates are for">
+  {
+    uses.map((use) => (
+      <div class="iso-use" role="listitem" data-tone={use.tone}>
+        <span class="iso-use-icon">
+          <Icon name={use.icon} size={18} />
+        </span>
+        <strong>{use.title}</strong>
+        <span class="iso-use-text">{use.text}</span>
+      </div>
+    ))
+  }
+</div>
+
+<style>
+  .iso-uses {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 12px;
+    margin-block: 24px 32px;
+  }
+  .iso-use {
+    --tone: var(--candy-pink);
+    display: grid;
+    grid-template-columns: 36px minmax(0, 1fr);
+    column-gap: 12px;
+    row-gap: 2px;
+    align-content: start;
+    padding: 14px 16px;
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    background: color-mix(in srgb, var(--surface) 70%, transparent);
+  }
+  .iso-use[data-tone="lilac"] {
+    --tone: var(--candy-lilac);
+  }
+  .iso-use[data-tone="blue"] {
+    --tone: var(--candy-blue);
+  }
+  .iso-use[data-tone="yellow"] {
+    --tone: var(--candy-yellow);
+  }
+  .iso-use-icon {
+    grid-row: span 2;
+    display: grid;
+    place-items: center;
+    width: 36px;
+    height: 36px;
+    border-radius: 10px;
+    background: color-mix(in srgb, var(--tone) 15%, transparent);
+    color: var(--tone);
+  }
+  .iso-use strong {
+    color: var(--text);
+    font-size: var(--fs-md);
+    line-height: 1.3;
+  }
+  .iso-use-text {
+    color: var(--body);
+    font-size: var(--fs-ui);
+    line-height: 1.45;
+  }
+  @media (max-width: 900px) {
+    .iso-uses {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+  }
+  @media (max-width: 560px) {
+    .iso-uses {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+</style>

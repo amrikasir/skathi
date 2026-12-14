@@ -1,0 +1,202 @@
+---
+interface Props {
+  caption?: string;
+}
+
+const { caption } = Astro.props;
+
+const grants = [
+  { option: "expose", tone: "pink", title: "Your functions", note: "as host:<namespace> modules" },
+  { option: "modules", tone: "lilac", title: "Modules", note: "skathi:… by name, native:… of the embedder" },
+  { option: "fs", tone: "blue", title: "Files", note: "the files and folders you list" },
+  { option: "net", tone: "yellow", title: "Network", note: "fetch, WebSocket and TCP, by pattern" },
+  { option: "storage", tone: "pink", title: "Storage", note: "localStorage, sessionStorage, indexedDB" },
+  { option: "partition", tone: "lilac", title: "A partition", note: "cookies, storage and cache that stay" },
+] as const;
+
+const top = 52;
+const step = 58;
+const rowY = (index: number) => top + index * step;
+const deniedY = rowY(grants.length);
+---
+
+<figure class="iso-grants wide">
+  <svg
+    viewBox="0 0 1200 470"
+    role="img"
+    aria-label="How an isolate reaches anything. Code in the isolate starts with its own globals only. Each option of create opens one door: expose to your functions, modules to standard and native modules, fs to listed files and folders, net to fetch, WebSocket and TCP by pattern, storage to Web Storage and IndexedDB, and partition to cookies, storage and cache that persist. Anything not granted does not exist inside the isolate."
+  >
+    <defs>
+      <marker id="grant-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+        <path d="M0 0 L10 5 L0 10 z" class="grant-head"></path>
+      </marker>
+    </defs>
+
+    <text x="24" y="26" class="grant-band">Inside</text>
+    <text x="408" y="26" class="grant-band">The options of create()</text>
+    <text x="668" y="26" class="grant-band">What they open</text>
+
+    <rect x="24" y="44" width="296" height={deniedY + 8} rx="18" class="grant-isolate"></rect>
+    <text x="48" y="84" class="grant-title">The isolate</text>
+    <text x="48" y="112" class="grant-text">Its own globals and prototypes.</text>
+    <text x="48" y="134" class="grant-text">Its own module registry.</text>
+    <text x="48" y="156" class="grant-text">The JavaScript language.</text>
+    <text x="48" y="200" class="grant-small">No fetch, no files, no skathi:</text>
+    <text x="48" y="220" class="grant-small">modules, none of your objects.</text>
+    <text x="48" y="264" class="grant-small">Each door on the right is one</text>
+    <text x="48" y="284" class="grant-small">line in the options, and the app</text>
+    <text x="48" y="304" class="grant-small">checks every call that uses it.</text>
+
+    {
+      grants.map((grant, index) => {
+        const y = rowY(index);
+        return (
+          <g class="grant-row" data-tone={grant.tone}>
+            <path d={`M320 ${y + 22} H398`} class="grant-line grant-flow" marker-end="url(#grant-arrow)" />
+            <rect x="408" y={y} width="176" height="44" rx="22" class="grant-chip" />
+            <text x="496" y={y + 27.5} class="grant-option">
+              {grant.option}
+            </text>
+            <path d={`M584 ${y + 22} H658`} class="grant-line grant-flow" marker-end="url(#grant-arrow)" />
+            <rect x="668" y={y} width="508" height="44" rx="12" class="grant-target" />
+            <text x="688" y={y + 27.5} class="grant-target-title">
+              {grant.title}
+            </text>
+            <text x="812" y={y + 27.5} class="grant-text">
+              {grant.note}
+            </text>
+          </g>
+        );
+      })
+    }
+
+    <path d={`M320 ${deniedY + 22} H386`} class="grant-line grant-dash"></path>
+    <path d={`M392 ${deniedY + 14} l16 16 m0 -16 l-16 16`} class="grant-cross"></path>
+    <text x="424" y={deniedY + 27.5} class="grant-denied">
+      Anything else is not there: the global is absent, and the import fails to link.
+    </text>
+  </svg>
+  {caption && <figcaption>{caption}</figcaption>}
+</figure>
+
+<style>
+  .iso-grants {
+    margin-block: 32px;
+  }
+  .iso-grants svg {
+    display: block;
+    width: 100%;
+    height: auto;
+    font-family: inherit;
+  }
+  .iso-grants figcaption {
+    margin-top: 12px;
+    color: var(--muted);
+    font-size: var(--fs-sm);
+    text-align: center;
+  }
+  .iso-grants text {
+    fill: var(--text);
+  }
+  .iso-grants .grant-band {
+    fill: var(--muted);
+    font-size: 13.5px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+  }
+  .iso-grants .grant-isolate {
+    fill: color-mix(in srgb, var(--candy-pink) 7%, var(--surface));
+    stroke: var(--border-strong);
+    stroke-width: 1.4;
+    stroke-dasharray: 5 6;
+  }
+  .iso-grants .grant-title {
+    font-size: 19px;
+    font-weight: 700;
+  }
+  .iso-grants .grant-text {
+    fill: var(--body, var(--text));
+    font-size: 14px;
+  }
+  .iso-grants .grant-small {
+    fill: var(--muted);
+    font-size: 13.5px;
+  }
+  .grant-row {
+    --tone: var(--candy-pink);
+  }
+  .grant-row[data-tone="lilac"] {
+    --tone: var(--candy-lilac);
+  }
+  .grant-row[data-tone="blue"] {
+    --tone: var(--candy-blue);
+  }
+  .grant-row[data-tone="yellow"] {
+    --tone: var(--candy-yellow);
+  }
+  .iso-grants .grant-chip {
+    fill: color-mix(in srgb, var(--tone) 14%, var(--surface));
+    stroke: var(--tone);
+    stroke-width: 1.6;
+  }
+  .iso-grants .grant-option {
+    font-family: var(--font-code);
+    font-size: 14.5px;
+    font-weight: 600;
+    text-anchor: middle;
+  }
+  .iso-grants .grant-target {
+    fill: var(--surface);
+    stroke: var(--border-strong);
+    stroke-width: 1.2;
+  }
+  .iso-grants .grant-target-title {
+    font-size: 15px;
+    font-weight: 700;
+  }
+  .iso-grants .grant-line {
+    fill: none;
+    stroke: var(--muted);
+    stroke-width: 1.5;
+  }
+  .iso-grants .grant-flow {
+    stroke: var(--tone);
+    stroke-dasharray: 4 5;
+    animation: grant-flow 1.1s linear infinite;
+  }
+  .iso-grants .grant-dash {
+    stroke-dasharray: 4 5;
+  }
+  .iso-grants .grant-cross {
+    fill: none;
+    stroke: var(--candy-pink);
+    stroke-width: 2.2;
+    stroke-linecap: round;
+  }
+  .iso-grants .grant-denied {
+    fill: var(--muted);
+    font-size: 14px;
+  }
+  .iso-grants .grant-head {
+    fill: var(--muted);
+  }
+  @keyframes grant-flow {
+    to {
+      stroke-dashoffset: -18;
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .iso-grants .grant-flow {
+      animation: none;
+    }
+  }
+  @media (max-width: 720px) {
+    .iso-grants {
+      overflow-x: auto;
+    }
+    .iso-grants svg {
+      min-width: 860px;
+    }
+  }
+</style>

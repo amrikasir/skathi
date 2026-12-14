@@ -1,0 +1,246 @@
+---
+type Mark = "yes" | "part" | "no";
+
+interface Row {
+  label: string;
+  value: string;
+  mark?: Mark;
+}
+
+interface Level {
+  tone: "pink" | "lilac" | "blue";
+  name: string;
+  value: string;
+  distance: 1 | 2 | 3;
+  boundary: string;
+  fits: string;
+  rows: Row[];
+  limit: string;
+}
+
+const levels: Level[] = [
+  {
+    tone: "pink",
+    name: "Low",
+    value: '"realm"',
+    distance: 1,
+    boundary: "An API boundary",
+    fits: "Many small scripts you mostly trust to behave: formulas, rules, small extensions.",
+    rows: [
+      { label: "Runs in", value: "The app's VM, on the app's thread" },
+      { label: "Heap", value: "The app's", mark: "no" },
+      { label: "Memory limit", value: "None", mark: "no" },
+      { label: "A slow task", value: "Holds your frame until taskTime", mark: "part" },
+      { label: "An engine crash", value: "Ends the app", mark: "no" },
+      { label: "JIT", value: "The app's setting" },
+    ],
+    limit: "256 at once",
+  },
+  {
+    tone: "lilac",
+    name: "Moderate",
+    value: '"vm"',
+    distance: 2,
+    boundary: "A robustness boundary",
+    fits: "The default. A hungry or stuck script stays off your thread and inside its heap.",
+    rows: [
+      { label: "Runs in", value: "A VM of its own, on its own thread" },
+      { label: "Heap", value: "Its own", mark: "yes" },
+      { label: "Memory limit", value: "A soft heap limit", mark: "part" },
+      { label: "A slow task", value: "Stays off your thread", mark: "yes" },
+      { label: "An engine crash", value: "Ends the app", mark: "no" },
+      { label: "JIT", value: "The app's setting" },
+    ],
+    limit: "16 at once",
+  },
+  {
+    tone: "blue",
+    name: "Max",
+    value: '"process"',
+    distance: 3,
+    boundary: "A process boundary",
+    fits: "Code that may crash or eat memory. The app starts another helper right after.",
+    rows: [
+      { label: "Runs in", value: "A helper process" },
+      { label: "Heap", value: "Its own", mark: "yes" },
+      { label: "Memory limit", value: "The whole process, hard or polled", mark: "yes" },
+      { label: "A slow task", value: "Stays off your thread", mark: "yes" },
+      { label: "An engine crash", value: "Ends the helper only", mark: "yes" },
+      { label: "JIT", value: "Off unless you pass jit: true" },
+    ],
+    limit: "8 at once",
+  },
+];
+
+const markLabel: Record<Mark, string> = { yes: "Contained", part: "Partly contained", no: "Shared with the app" };
+---
+
+<div class="iso-cards wide" role="group" aria-label="The three isolation levels compared">
+  {
+    levels.map((level) => (
+      <section class="iso-card" data-tone={level.tone}>
+        <header>
+          <div class="iso-card-name">
+            <strong class="iso-card-title">{level.name}</strong>
+            <code>{level.value}</code>
+          </div>
+          <div class="iso-distance" role="img" aria-label={`Distance from the app: ${level.distance} of 3`}>
+            {[1, 2, 3].map((step) => (
+              <span data-on={step <= level.distance ? "" : undefined} />
+            ))}
+          </div>
+        </header>
+        <p class="iso-card-boundary">{level.boundary}</p>
+        <p class="iso-card-fits">{level.fits}</p>
+        <dl>
+          {level.rows.map((row) => (
+            <div>
+              <dt>{row.label}</dt>
+              <dd>
+                {row.mark && <span class="iso-mark" data-mark={row.mark} role="img" aria-label={markLabel[row.mark]} />}
+                {row.value}
+              </dd>
+            </div>
+          ))}
+        </dl>
+        <p class="iso-card-limit">{level.limit}</p>
+      </section>
+    ))
+  }
+</div>
+
+<style>
+  .iso-cards {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 16px;
+    margin-block: 28px 32px;
+  }
+  .iso-card {
+    --tone: var(--candy-pink);
+    display: flex;
+    flex-direction: column;
+    padding: 20px 20px 18px;
+    border: 1px solid color-mix(in srgb, var(--tone) 45%, var(--border));
+    border-radius: 16px;
+    background:
+      radial-gradient(ellipse at 0% 0%, color-mix(in srgb, var(--tone) 14%, transparent), transparent 60%),
+      var(--surface);
+  }
+  .iso-card[data-tone="lilac"] {
+    --tone: var(--candy-lilac);
+  }
+  .iso-card[data-tone="blue"] {
+    --tone: var(--candy-blue);
+  }
+  .iso-card header {
+    display: flex;
+    flex-direction: column-reverse;
+    gap: 16px;
+  }
+  .iso-card-name {
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+    min-width: 0;
+  }
+  .iso-card-title {
+    margin: 0;
+    color: var(--text);
+    font-size: var(--fs-h3);
+    line-height: 1.2;
+  }
+  .iso-card header code {
+    white-space: nowrap;
+    padding: 2px 8px;
+    border: 1px solid color-mix(in srgb, var(--tone) 50%, transparent);
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--tone) 14%, transparent);
+    color: var(--text);
+    font-size: var(--fs-xs);
+  }
+  .iso-distance {
+    display: flex;
+    gap: 5px;
+  }
+  .iso-distance span {
+    flex: 1;
+    height: 5px;
+    border-radius: 3px;
+    background: color-mix(in srgb, var(--muted) 24%, transparent);
+  }
+  .iso-distance span[data-on] {
+    background: var(--tone);
+  }
+  .iso-card p {
+    margin: 0;
+  }
+  .iso-card .iso-card-boundary {
+    margin-top: 14px;
+    color: var(--text);
+    font-size: var(--fs-md);
+    font-weight: 700;
+  }
+  .iso-card .iso-card-fits {
+    margin-top: 6px;
+    color: var(--body);
+    font-size: var(--fs-ui);
+    line-height: 1.5;
+  }
+  .iso-card dl {
+    flex: 1;
+    margin: 16px 0 0;
+    padding: 0;
+  }
+  .iso-card dl > div {
+    padding: 9px 0;
+    border-top: 1px solid color-mix(in srgb, var(--border) 80%, transparent);
+  }
+  .iso-card dt {
+    margin: 0;
+    color: var(--muted);
+    font-size: var(--fs-xs);
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+  }
+  .iso-card dd {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    margin: 3px 0 0;
+    color: var(--text);
+    font-size: var(--fs-ui);
+    line-height: 1.4;
+  }
+  .iso-mark {
+    flex: none;
+    width: 9px;
+    height: 9px;
+    border: 1.5px solid var(--tone);
+    border-radius: 50%;
+    transform: translateY(-0.5px);
+  }
+  .iso-mark[data-mark="yes"] {
+    background: var(--tone);
+  }
+  .iso-mark[data-mark="part"] {
+    background: linear-gradient(90deg, var(--tone) 50%, transparent 50%);
+  }
+  .iso-mark[data-mark="no"] {
+    border-color: color-mix(in srgb, var(--muted) 70%, transparent);
+  }
+  .iso-card .iso-card-limit {
+    margin-top: 12px;
+    padding-top: 12px;
+    border-top: 1px solid color-mix(in srgb, var(--border) 80%, transparent);
+    color: var(--tone);
+    font-size: var(--fs-ui);
+    font-weight: 700;
+  }
+  @media (max-width: 900px) {
+    .iso-cards {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+</style>

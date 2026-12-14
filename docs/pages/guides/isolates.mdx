@@ -7,16 +7,16 @@ group: Performance
 order: 6.85
 ---
 
+import GrantsDiagram from "../../src/components/isolates/GrantsDiagram.astro";
+import LevelCards from "../../src/components/isolates/LevelCards.astro";
+import LevelsDiagram from "../../src/components/isolates/LevelsDiagram.astro";
+import Uses from "../../src/components/isolates/Uses.astro";
+
 An isolate is a second JavaScript world inside your app. It has its own globals, its own built-in prototypes and its own module registry, and it starts with the language and little else: no `fetch`, no files, no `skathi:` modules, no way to reach the app's objects. The app hands over exactly what the code needs, sets limits, and can stop it at any moment.
 
 That is useful well beyond plugins:
 
-- **Extensions and plugins** that other people write for your app.
-- **User scripts**: macros, formulas, automation rules, a "run this snippet" box.
-- **Code a model wrote**, run with a time limit and no network.
-- **A library you would rather not trust** with the whole app: give it one folder and one host.
-- **Separate sessions**: two accounts of one service, each with its own cookies and storage.
-- **Risky work**, such as parsing a hostile file, in a process whose crash is not yours.
+<Uses />
 
 Everything lives in [`skathi:isolator`](/std/#skathiisolator).
 
@@ -59,20 +59,11 @@ Four things happened there:
 
 The level decides how far the isolate stands from your app. A further one costs more to start and survives more.
 
-|                              | Low (`"realm"`)                   | Moderate (`"vm"`)                  | Max (`"process"`)                 |
-| ---------------------------- | --------------------------------- | ---------------------------------- | --------------------------------- |
-| Runs in                      | the app's VM, on the app's thread | a VM of its own, on its own thread | a helper process                  |
-| Heap                         | the app's                         | its own                            | its own                           |
-| A loop that never ends       | stopped by `taskTime`             | stopped by `taskTime`              | stopped by `taskTime`             |
-| A slow task holds your frame | yes, until `taskTime`             | no                                 | no                                |
-| Memory limit                 | none                              | a soft heap limit                  | the whole process, hard or polled |
-| An engine crash              | ends the app                      | ends the app                       | ends the helper only              |
-| JIT                          | the app's setting                 | the app's setting                  | off unless you pass `jit: true`   |
-| At once                      | 256                               | 16                                 | 8                                 |
+<LevelsDiagram caption="Low shares the app's VM. Moderate gets a VM and a thread inside the app's process. Max gets a process." />
 
-- **Low** is an API boundary. It is the cheapest per isolate, so it suits many small scripts you mostly trust to behave: formulas, rules, small extensions.
-- **Moderate** adds robustness. A hungry or stuck script stays off your thread and inside its heap. It is the default choice.
-- **Max** is a process boundary. A crash, an out-of-memory or a runaway computation stays out of the app, which can start another helper right after.
+<LevelCards />
+
+A full dot means the isolate keeps that to itself, an empty one that it shares it with the app. A loop that never ends is stopped by `taskTime` at every level.
 
 The helper runs with the user's OS permissions. Skathi's grants are what keep an isolate in bounds at every level.
 
@@ -119,15 +110,9 @@ Arguments and results cross as structured clones. Neither side ever holds the ot
 
 Everything an isolate can reach is listed in `create`. Leave an option out and that door does not exist: the global is absent, and the import fails while linking.
 
-| Option      | Gives the isolate                                                               |
-| ----------- | ------------------------------------------------------------------------------- |
-| `expose`    | Your own functions, as `host:<namespace>` modules                               |
-| `modules`   | Standard modules by full specifier, and `native:<name>` modules of the embedder |
-| `fs`        | Files and folders, with `skathi:fs`                                             |
-| `net`       | `fetch`, `WebSocket`, TCP, a cookie jar and an HTTP cache                       |
-| `storage`   | `localStorage`, `sessionStorage` and `indexedDB`                                |
-| `partition` | A named home for cookies, storage and cache that outlives the isolate           |
-| `limits`    | `memory` in bytes and `taskTime` in milliseconds                                |
+<GrantsDiagram caption="An isolate starts with the language alone. Each option of create() opens one door, and the app checks every call that goes through it." />
+
+`limits` sets `memory` in bytes and `taskTime` in milliseconds; [Limits](#limits) has the details.
 
 WebAssembly is the one thing that is on where the host has it. Pass `wasm: false` to take it away.
 

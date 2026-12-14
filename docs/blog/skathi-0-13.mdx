@@ -22,6 +22,7 @@ import BarChart from "../src/components/blog/BarChart.astro";
 import BatchChart from "../src/components/blog/BatchChart.astro";
 import Feature from "../src/components/blog/Feature.astro";
 import FeatureGrid from "../src/components/blog/FeatureGrid.astro";
+import LevelsDiagram from "../src/components/isolates/LevelsDiagram.astro";
 import Point from "../src/components/blog/Point.astro";
 import Points from "../src/components/blog/Points.astro";
 import timings from "../../benches/intrinsics/results/skathi-0-13.json";
@@ -77,6 +78,8 @@ That script can call `locale()`, fetch from one API, use 32 MiB and run for 250 
 ### Three distances
 
 How far the code stands from your app is one option:
+
+<LevelsDiagram caption="Low shares the app's VM. Moderate gets a VM and a thread inside the app's process. Max gets a process." />
 
 | Level               | Runs in                      | Good for                                                      |
 | ------------------- | ---------------------------- | ------------------------------------------------------------- |
