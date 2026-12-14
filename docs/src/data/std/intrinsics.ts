@@ -1,4 +1,4 @@
-import { OK, section } from "./shared";
+import { OK, section, type Draft } from "./shared";
 
 const kernelDefinition =
   "Use a synchronous function with up to three plain parameters. Write an expression or a block of local `const` bindings followed by a single `return`.";
@@ -27,7 +27,7 @@ const kernelErrors = [
   "`RangeError` for an invalid scalar value or a kernel with more than 64 operations or 16 distinct constants.",
 ];
 
-export const intrinsics = section("skathi:intrinsics", { worker: true, unreleased: true }, [
+const drafts: Draft[] = [
   {
     slug: "simd",
     name: "Simd",
@@ -530,4 +530,10 @@ if (Avx2.isSupported) {
       "Avx2.isSupported",
     ],
   },
-]);
+];
+
+export const intrinsics = section(
+  "skathi:intrinsics",
+  { worker: true },
+  drafts.map((d): Draft => ({ since: "0.13.0", ...d })),
+);

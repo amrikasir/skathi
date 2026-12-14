@@ -137,7 +137,7 @@ const mainWindow = section("Main window", [
     kind: "property",
     summary: "Lets a pinch resize the main window about its centre.",
     platforms: os(OK, OK, PART),
-    since: "Unreleased",
+    since: "0.13.0",
     syntax: "appWindow.pinchResize: { keepAspect?: boolean } | null",
     notes: [
       "The default is `null`. Set `{}` to resize from the gesture’s starting frame and cumulative scale. The client keeps its starting aspect ratio and stops at size limits or the work area. With `keepAspect: false`, each axis can reach its limit independently. A ratio set with `setAspectRatio()` always applies.",
@@ -2294,7 +2294,7 @@ appWindow.addEventListener("move", () => {
     summary:
       "Fires on `appWindow` when the system's move or resize of the main window begins, before the first frame at a new size.",
     platforms: all(PART),
-    since: "Unreleased",
+    since: "0.13.0",
     syntax: 'appWindow.addEventListener("movestart" | "resizestart", (event: Event) => void)',
     notes: [
       HOST_EVENT,
@@ -3693,7 +3693,7 @@ function grab(e: PointerEvent) {
     summary: "Starts resizing the main window from one edge or corner with the mouse, from a `pointerdown` handler.",
     platforms: all(OK),
     since: "0.9.0",
-    platformSince: { macos: "Unreleased" },
+    platformSince: { macos: "0.13.0" },
     syntax: "appWindow.startResizeDragging(direction?: string): void",
     params: [
       {
