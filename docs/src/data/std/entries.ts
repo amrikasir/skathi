@@ -30,7 +30,7 @@ export type { Category, StdEntry };
 
 export const categoryNotes: Readonly<Partial<Record<Category, string>>> = {
   "skathi:isolator":
-    "Run code apart from the app, in a realm, a VM or a process of its own, with only the access you grant. See [Isolates](/guides/isolates/) for levels, grants, messages and limits.",
+    "Experimental. Run code apart from the app, in a realm, a VM or a process of its own, with only the access you grant. See [Isolates](/guides/isolates/) for levels, grants, messages and limits.",
   "skathi:app":
     "Ending and restarting the app and reading its version, and the `app*` objects for the desktop around it: windows, tray, hotkeys, storage, the shell and the rest. Their rows open their pages in the [App API](/app-api/) and [Window API](/window-api/) references.",
   "skathi:runtime":
@@ -44,7 +44,7 @@ export const categoryNotes: Readonly<Partial<Record<Category, string>>> = {
   "skathi:numeric":
     "Fixed-width integers and floats with the arithmetic of the width: wrapping, checked and saturating operations, bit operations and exact conversions.",
   "skathi:intrinsics":
-    "Apply a single operation to a typed array or native buffer, or combine operations in a reusable [F32](/std/simd-kernel-f32/), [F64](/std/simd-kernel-f64/) or [I32](/std/simd-kernel-i32/) kernel. [Simd](/std/simd/) chooses the implementation for the processor. You can also check [CPU features](/std/cpu/) and select an instruction set yourself.",
+    "Apply a single operation to a typed array or native buffer, or combine operations in a reusable [F32](/std/simd-kernel-f32/), [F64](/std/simd-kernel-f64/) or [I32](/std/simd-kernel-i32/) kernel. [Simd](/std/simd/) chooses the implementation for the processor. You can also check [CPU features](/std/cpu/) and select an instruction set yourself. The [SIMD guide](/guides/simd/) shows when a batch beats a JavaScript loop.",
   "skathi:toml": "TOML 1.1 to JS values and back, and `.toml` imports.",
   "skathi:binary":
     "Reading and writing binary formats: byte and bit cursors over a buffer, byte order, LEB128 integers, and CRC-32 and CRC-64 checksums.",

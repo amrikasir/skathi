@@ -117,6 +117,8 @@ const session = await isolator.create({
 
 `sk isolates` lists the isolates of a running app with their grants, limits and partition sizes. The [Isolates guide](/guides/isolates/) has every grant and every number.
 
+Isolates are experimental in 0.13: they work as described, and the API and the limits may still move.
+
 ## Skathi from C and .NET
 
 Until now, hosting Skathi inside your own program meant writing Rust. 0.13 adds two more ways in.
@@ -158,7 +160,7 @@ The [.NET host guide](/embedding/dotnet/) starts from a counter sample that need
 
 For eight floats, a JavaScript loop did a multiply and an add in about 6 ns. The fastest native call in the same test took over 260 ns. At 1,048,579 floats under AOT, `Simd.mulAddF32` was about four times as fast as the loop, taking 131 µs against 520 µs.
 
-With [`skathi:intrinsics`](/std/simd/), JavaScript can hand a whole batch to a native loop in one call. Element-wise operations take the destination first. Reductions take only the inputs and return one number. `Simd` picks an implementation for the current machine. You can also [check support](/std/instruction-sets/) with `Avx.isSupported` or `Sse.isSupported` and choose one yourself. When the target guarantees an instruction set, the build can fold the check to `true`.
+With [`skathi:intrinsics`](/std/simd/), JavaScript can hand a whole batch to a native loop in one call. Element-wise operations take the destination first. Reductions take only the inputs and return one number. `Simd` picks an implementation for the current machine. You can also [check support](/std/instruction-sets/) with `Avx.isSupported` or `Sse.isSupported` and choose one yourself. When the target guarantees an instruction set, the build can fold the check to `true`. The [SIMD guide](/guides/simd/) walks through all of it.
 
 ```ts
 import { Simd } from "skathi:intrinsics";

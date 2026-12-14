@@ -1,0 +1,191 @@
+---
+interface Family {
+  tone: "pink" | "blue" | "lilac";
+  title: string;
+  where: string;
+  bits: number;
+  sets: { name: string; runs: string }[];
+}
+
+const families: Family[] = [
+  {
+    tone: "pink",
+    title: "SSE",
+    where: "x64",
+    bits: 128,
+    sets: [
+      { name: "Sse", runs: "F32 arithmetic, comparisons, mulAddF32, reductions" },
+      { name: "Sse2", runs: "The same for F64, integers, bytes and the selects" },
+      { name: "Ssse3", runs: "shuffleBytes" },
+      { name: "Sse41", runs: "mulI32" },
+      { name: "Sse3, Sse42", runs: "Capability and vector width only" },
+    ],
+  },
+  {
+    tone: "blue",
+    title: "AVX",
+    where: "x64",
+    bits: 256,
+    sets: [
+      { name: "Avx", runs: "F32 and F64 arithmetic, comparisons, mulAdd, selectF64, reductions" },
+      { name: "Avx2", runs: "Integers, bytes, selectF32, selectI32, mulI32, shuffleBytes" },
+      { name: "Fma", runs: "fmaF32 and fmaF64" },
+    ],
+  },
+  {
+    tone: "lilac",
+    title: "NEON",
+    where: "ARM64",
+    bits: 128,
+    sets: [{ name: "Neon", runs: "Every buffer operation and reduction" }],
+  },
+];
+
+const lanes = (bits: number) => [
+  { type: "F32", count: bits / 32 },
+  { type: "F64", count: bits / 64 },
+  { type: "I32", count: bits / 32 },
+  { type: "U8", count: bits / 8 },
+];
+---
+
+<div class="simd-sets wide" role="group" aria-label="Instruction sets by vector width">
+  {
+    families.map((family) => (
+      <section class="simd-set" data-tone={family.tone}>
+        <header>
+          <strong>{family.title}</strong>
+          <span>{family.where}</span>
+          <span class="simd-set-bits">{family.bits}-bit</span>
+        </header>
+        <div class="simd-set-lanes">
+          {lanes(family.bits).map((lane) => (
+            <div class="simd-set-lane">
+              <span class="simd-set-type">{lane.type}</span>
+              <span class="simd-set-strip" role="img" aria-label={`${lane.count} ${lane.type} lanes in a vector`}>
+                {Array.from({ length: lane.count }, () => (
+                  <i />
+                ))}
+              </span>
+              <span class="simd-set-count">× {lane.count}</span>
+            </div>
+          ))}
+        </div>
+        <dl>
+          {family.sets.map((set) => (
+            <div>
+              <dt>{set.name}</dt>
+              <dd>{set.runs}</dd>
+            </div>
+          ))}
+        </dl>
+      </section>
+    ))
+  }
+</div>
+
+<style>
+  .simd-sets {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 16px;
+    margin-block: 28px 32px;
+  }
+  .simd-set {
+    --tone: var(--candy-pink);
+    padding: 20px 20px 12px;
+    border: 1px solid color-mix(in srgb, var(--tone) 45%, var(--border));
+    border-radius: 16px;
+    background:
+      radial-gradient(ellipse at 0% 0%, color-mix(in srgb, var(--tone) 14%, transparent), transparent 60%),
+      var(--surface);
+  }
+  .simd-set[data-tone="blue"] {
+    --tone: var(--candy-blue);
+  }
+  .simd-set[data-tone="lilac"] {
+    --tone: var(--candy-lilac);
+  }
+  .simd-set header {
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+  }
+  .simd-set header strong {
+    color: var(--text);
+    font-size: var(--fs-h3);
+    line-height: 1.2;
+  }
+  .simd-set header span {
+    color: var(--muted);
+    font-size: var(--fs-ui);
+  }
+  .simd-set header .simd-set-bits {
+    margin-left: auto;
+    padding: 2px 10px;
+    border: 1px solid color-mix(in srgb, var(--tone) 50%, transparent);
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--tone) 14%, transparent);
+    color: var(--text);
+    font-size: var(--fs-xs);
+    font-weight: 700;
+    white-space: nowrap;
+  }
+  .simd-set-lanes {
+    display: grid;
+    gap: 7px;
+    margin-top: 18px;
+  }
+  .simd-set-lane {
+    display: grid;
+    grid-template-columns: 34px minmax(0, 1fr) 44px;
+    align-items: center;
+    gap: 8px;
+  }
+  .simd-set-type,
+  .simd-set-count {
+    color: var(--muted);
+    font-family: var(--font-code);
+    font-size: var(--fs-xs);
+  }
+  .simd-set-count {
+    text-align: right;
+  }
+  .simd-set-strip {
+    display: flex;
+    gap: 2px;
+    height: 14px;
+  }
+  .simd-set-strip i {
+    flex: 1;
+    border: 1px solid color-mix(in srgb, var(--tone) 70%, transparent);
+    border-radius: 3px;
+    background: color-mix(in srgb, var(--tone) 22%, transparent);
+  }
+  .simd-set dl {
+    margin: 18px 0 0;
+    padding: 0;
+  }
+  .simd-set dl > div {
+    padding: 9px 0;
+    border-top: 1px solid color-mix(in srgb, var(--border) 80%, transparent);
+  }
+  .simd-set dt {
+    margin: 0;
+    color: var(--text);
+    font-family: var(--font-code);
+    font-size: var(--fs-sm);
+    font-weight: 600;
+  }
+  .simd-set dd {
+    margin: 2px 0 0;
+    color: var(--body);
+    font-size: var(--fs-ui);
+    line-height: 1.4;
+  }
+  @media (max-width: 900px) {
+    .simd-sets {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+</style>

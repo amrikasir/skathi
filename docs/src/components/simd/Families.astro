@@ -1,0 +1,137 @@
+---
+import Icon from "../Icon.astro";
+
+const families = [
+  {
+    icon: "gauge",
+    tone: "pink",
+    title: "Single precision",
+    buffer: "Float32Array",
+    ops: ["addF32", "subF32", "mulF32", "divF32", "sqrtF32", "absF32", "mulAddF32", "fmaF32"],
+  },
+  {
+    icon: "gauge",
+    tone: "lilac",
+    title: "Double precision",
+    buffer: "Float64Array",
+    ops: ["addF64", "subF64", "mulF64", "divF64", "sqrtF64", "absF64", "mulAddF64", "fmaF64"],
+  },
+  {
+    icon: "braces",
+    tone: "blue",
+    title: "Signed integers",
+    buffer: "Int32Array",
+    ops: ["addI32", "subI32", "mulI32", "shiftLeftI32", "shiftRightI32"],
+  },
+  {
+    icon: "grid",
+    tone: "yellow",
+    title: "Bytes",
+    buffer: "Uint8Array",
+    ops: ["addSaturateU8", "subSaturateU8", "andU8", "orU8", "xorU8", "andNotU8", "shuffleBytes"],
+  },
+  {
+    icon: "shapes",
+    tone: "pink",
+    title: "Compare and choose",
+    buffer: "a mask per element",
+    ops: ["equalF32", "greaterThanF32", "lessThanF32", "selectF32", "selectF64", "selectI32"],
+  },
+  {
+    icon: "layers",
+    tone: "lilac",
+    title: "One number back",
+    buffer: "a reduction",
+    ops: ["sumF32", "dotF32", "minF32", "maxF32", "sumF64", "dotF64", "minF64", "maxF64"],
+  },
+] as const;
+---
+
+<div class="simd-families" role="list" aria-label="What Simd can do">
+  {
+    families.map((family) => (
+      <div class="simd-family" role="listitem" data-tone={family.tone}>
+        <span class="simd-family-icon">
+          <Icon name={family.icon} size={18} />
+        </span>
+        <strong>{family.title}</strong>
+        <span class="simd-family-buffer">{family.buffer}</span>
+        <span class="simd-family-ops">
+          {family.ops.map((op) => (
+            <code>{op}</code>
+          ))}
+        </span>
+      </div>
+    ))
+  }
+</div>
+
+<style>
+  .simd-families {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+    margin-block: 24px 32px;
+  }
+  .simd-family {
+    --tone: var(--candy-pink);
+    display: grid;
+    grid-template-columns: 36px minmax(0, 1fr);
+    column-gap: 12px;
+    row-gap: 2px;
+    align-content: start;
+    padding: 14px 16px 16px;
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    background: color-mix(in srgb, var(--surface) 70%, transparent);
+  }
+  .simd-family[data-tone="lilac"] {
+    --tone: var(--candy-lilac);
+  }
+  .simd-family[data-tone="blue"] {
+    --tone: var(--candy-blue);
+  }
+  .simd-family[data-tone="yellow"] {
+    --tone: var(--candy-yellow);
+  }
+  .simd-family-icon {
+    grid-row: span 2;
+    display: grid;
+    place-items: center;
+    width: 36px;
+    height: 36px;
+    border-radius: 10px;
+    background: color-mix(in srgb, var(--tone) 15%, transparent);
+    color: var(--tone);
+  }
+  .simd-family strong {
+    color: var(--text);
+    font-size: var(--fs-md);
+    line-height: 1.3;
+  }
+  .simd-family-buffer {
+    color: var(--muted);
+    font-size: var(--fs-sm);
+  }
+  .simd-family-ops {
+    grid-column: 1 / -1;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 12px;
+  }
+  .simd-family-ops code {
+    padding: 2px 8px;
+    border: 1px solid color-mix(in srgb, var(--tone) 40%, var(--border));
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--tone) 10%, transparent);
+    color: var(--text);
+    font-size: var(--fs-xs);
+    white-space: nowrap;
+  }
+  @media (max-width: 640px) {
+    .simd-families {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+</style>

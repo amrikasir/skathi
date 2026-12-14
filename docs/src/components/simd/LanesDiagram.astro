@@ -1,0 +1,220 @@
+---
+interface Props {
+  caption?: string;
+}
+
+const { caption } = Astro.props;
+
+const a = [1, 2, 3, 4, 5, 6, 7, 8];
+const result = a.map((value) => value * 2 + 0.5);
+const active = 2;
+const cell = 52;
+const pitch = 58;
+
+const sides = [
+  { x: 96, kind: "scalar", title: "A JavaScript loop", note: "One element a turn. Eight turns." },
+  { x: 716, kind: "vector", title: "A 256-bit AVX register", note: "Eight floats a turn. One turn." },
+] as const;
+
+const rows = [
+  { y: 72, label: "a", values: a.map(String) },
+  { y: 118, label: "b", values: a.map(() => "2") },
+  { y: 164, label: "c", values: a.map(() => "0.5") },
+] as const;
+---
+
+<figure class="simd-lanes wide">
+  <svg
+    viewBox="0 0 1200 372"
+    role="img"
+    aria-label="A JavaScript loop computes a times b plus c for one array element per turn and needs eight turns for eight elements. A 256-bit AVX register holds eight floats and computes all eight results in one turn."
+  >
+    <defs>
+      <marker id="lanes-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+        <path d="M0 0 L10 5 L0 10 z" class="lanes-head"></path>
+      </marker>
+    </defs>
+    {
+      sides.map((side) => {
+        const on = (index: number) => side.kind === "vector" || index === active;
+        const done = (index: number) => side.kind === "vector" || index <= active;
+        return (
+          <g class="lanes-side" data-kind={side.kind}>
+            <text x={side.x - 40} y="36" class="lanes-title">
+              {side.title}
+            </text>
+            {rows.map((row) => (
+              <>
+                <text x={side.x - 24} y={row.y + 24} class="lanes-label">
+                  {row.label}
+                </text>
+                {row.values.map((value, index) => (
+                  <>
+                    <rect
+                      x={side.x + index * pitch}
+                      y={row.y}
+                      width={cell}
+                      height="36"
+                      rx="8"
+                      class:list={["lanes-cell", on(index) && "lanes-on"]}
+                    />
+                    <text x={side.x + index * pitch + cell / 2} y={row.y + 23.5} class="lanes-value">
+                      {value}
+                    </text>
+                  </>
+                ))}
+              </>
+            ))}
+            {side.kind === "vector" && (
+              <rect x={side.x - 8} y="62" width={pitch * 8 + 10} height="148" rx="14" class="lanes-register" />
+            )}
+            {a.map(
+              (_, index) =>
+                on(index) && (
+                  <path
+                    d={`M${side.x + index * pitch + cell / 2} 204 V246`}
+                    class="lanes-line lanes-flow"
+                    marker-end="url(#lanes-arrow)"
+                  />
+                ),
+            )}
+            <text x={side.x - 24} y="280" class="lanes-label">
+              dst
+            </text>
+            {result.map((value, index) => (
+              <>
+                <rect
+                  x={side.x + index * pitch}
+                  y="256"
+                  width={cell}
+                  height="36"
+                  rx="8"
+                  class:list={["lanes-cell", on(index) && "lanes-out", !done(index) && "lanes-empty"]}
+                />
+                {done(index) && (
+                  <text x={side.x + index * pitch + cell / 2} y="279.5" class="lanes-value">
+                    {value}
+                  </text>
+                )}
+              </>
+            ))}
+            <text x={side.x + (pitch * 8 - 6) / 2} y="330" class="lanes-note">
+              {side.note}
+            </text>
+          </g>
+        );
+      })
+    }
+    <text x="622" y="141" class="lanes-op">a × b + c</text>
+  </svg>
+  {caption && <figcaption>{caption}</figcaption>}
+</figure>
+
+<style>
+  .simd-lanes {
+    margin-block: 32px;
+  }
+  .simd-lanes svg {
+    display: block;
+    width: 100%;
+    height: auto;
+    font-family: inherit;
+  }
+  .simd-lanes figcaption {
+    margin-top: 12px;
+    color: var(--muted);
+    font-size: var(--fs-sm);
+    text-align: center;
+  }
+  .lanes-side {
+    --tone: var(--candy-pink);
+  }
+  .lanes-side[data-kind="vector"] {
+    --tone: var(--candy-blue);
+  }
+  .simd-lanes text {
+    fill: var(--text);
+  }
+  .simd-lanes .lanes-title {
+    font-size: 17.5px;
+    font-weight: 700;
+  }
+  .simd-lanes .lanes-label {
+    fill: var(--muted);
+    font-family: var(--font-code);
+    font-size: 14px;
+    text-anchor: end;
+  }
+  .simd-lanes .lanes-cell {
+    fill: var(--surface);
+    stroke: var(--border-strong);
+    stroke-width: 1.2;
+  }
+  .simd-lanes .lanes-on {
+    fill: color-mix(in srgb, var(--tone) 12%, var(--surface));
+    stroke: var(--tone);
+    stroke-width: 1.6;
+  }
+  .simd-lanes .lanes-out {
+    fill: color-mix(in srgb, var(--tone) 22%, var(--surface));
+    stroke: var(--tone);
+    stroke-width: 1.8;
+  }
+  .simd-lanes .lanes-empty {
+    fill: transparent;
+    stroke-dasharray: 4 4;
+  }
+  .simd-lanes .lanes-register {
+    fill: none;
+    stroke: color-mix(in srgb, var(--tone) 60%, transparent);
+    stroke-width: 1.4;
+    stroke-dasharray: 5 6;
+  }
+  .simd-lanes .lanes-value {
+    font-family: var(--font-code);
+    font-size: 13.5px;
+    text-anchor: middle;
+  }
+  .simd-lanes .lanes-note {
+    fill: var(--muted);
+    font-size: 14px;
+    text-anchor: middle;
+  }
+  .simd-lanes .lanes-op {
+    fill: var(--muted);
+    font-family: var(--font-code);
+    font-size: 15px;
+    font-weight: 600;
+    text-anchor: middle;
+  }
+  .simd-lanes .lanes-line {
+    fill: none;
+    stroke: var(--tone);
+    stroke-width: 1.5;
+  }
+  .simd-lanes .lanes-flow {
+    stroke-dasharray: 4 5;
+    animation: lanes-flow 1.1s linear infinite;
+  }
+  .simd-lanes .lanes-head {
+    fill: var(--muted);
+  }
+  @keyframes lanes-flow {
+    to {
+      stroke-dashoffset: -18;
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .simd-lanes .lanes-flow {
+      animation: none;
+    }
+  }
+  @media (max-width: 720px) {
+    .simd-lanes {
+      overflow-x: auto;
+    }
+    .simd-lanes svg {
+      min-width: 860px;
+    }
+  }
+</style>
