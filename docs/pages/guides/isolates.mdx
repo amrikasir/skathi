@@ -116,7 +116,7 @@ Everything an isolate can reach is listed in `create`. Leave an option out and t
 
 `limits` sets `memory` in bytes and `taskTime` in milliseconds; [Limits](#limits) has the details.
 
-WebAssembly is the one thing that is on where the host has it. Pass `wasm: false` to take it away.
+Use a `"process"` isolate for WebAssembly. A loop inside a module can run without reaching an interruption point, so only a separate helper can guarantee a stop. At that level WebAssembly is on when the host provides it. Pass `wasm: false` to turn it off. For `"realm"` and `"vm"`, `supports(level).wasm` is false and requesting `wasm: true` rejects with `unsupported`.
 
 A grant your app could not use itself is refused: `create` rejects with `denied`. A grant the host cannot honour rejects with `unsupported`.
 
@@ -367,13 +367,16 @@ Every isolate has one **byte budget** of 64 MiB. It covers data in transit, pend
 
 You can set these limits when creating an isolate.
 
-| `limits`    | Low                                                | Moderate                                    | Max                                              |
-| ----------- | -------------------------------------------------- | ------------------------------------------- | ------------------------------------------------ |
-| `memory`    | rejected with `unsupported`: the heap is the app's | a soft heap limit, checked by the collector | the whole helper process, engine start included  |
-| `taskTime`  | always on, 1,000 ms unless you say otherwise       | one uninterrupted task                      | each task, plus the helper's own CPU time        |
-| `startTime` | unsupported                                        | unsupported                                 | milliseconds for helper startup, default 120,000 |
+| Setting     | Low                                                | Moderate                                    | Max                                               |
+| ----------- | -------------------------------------------------- | ------------------------------------------- | ------------------------------------------------- |
+| `wasm`      | unavailable (`"realm"`)                            | unavailable (`"vm"`)                        | available when `supports("process").wasm` is true |
+| `memory`    | rejected with `unsupported`: the heap is the app's | a soft heap limit, checked by the collector | the whole helper process, engine start included   |
+| `taskTime`  | always on, 1,000 ms unless you say otherwise       | one uninterrupted task                      | each task, plus the helper's own CPU time         |
+| `startTime` | unsupported                                        | unsupported                                 | milliseconds for helper startup, default 120,000  |
 
 `await sandbox.memory()` reports `heapSize`, `heapCapacity` and `external`, and at Max the latest `process` sample in bytes.
+
+When a VM stops, Skathi revokes its grants immediately and allows one second for its thread to return and flush storage. If a native call or a flush takes longer, `exited` settles with the original reason and `lingering: true`. Pending calls reject with that reason. Skathi logs one warning. Both `isolator.list()` and `sk isolates` show the VM as `lingering`. It keeps its thread slot and partition claim until the thread finishes. Its handle then reads `closed` and it leaves both lists.
 
 ## How an isolate ends
 
@@ -394,7 +397,7 @@ exit.reason; // "terminated"
 
 - Pending calls reject with an `IsolateError` carrying that reason as its `code`, along with `isolateId` and `isolateName`. Calls after the exit reject with `terminated`.
 - Reloading the app terminates its isolates.
-- With disk grants, the exit settles after the VM has stopped and the final flush has finished. Without them, the VM can report its end while its thread still holds a slot during teardown.
+- A VM normally releases its slot and partition before `exited` settles. If `exit.lingering` is true, the thread is still finishing and storage writes are unconfirmed. See [Limits](#limits).
 - `isolator.list()` returns the live ones. An isolate is `AsyncDisposable`, so `await using` terminates it at the end of a block.
 
 `sk isolates` lists a running app's isolates with their levels, grants, limits, state, cookie mode, partition and its usage.
