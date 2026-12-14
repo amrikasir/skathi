@@ -1686,6 +1686,9 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn vn_set_frame(&self, _origin: Option<Point<Pixels>>, _size: Option<Size<Pixels>>) -> bool {
         false
     }
+    /// Apply a complete gesture frame during input dispatch, in the coordinates of `bounds()`.
+    #[cfg(target_os = "macos")]
+    fn vn_set_gesture_frame(&self, _frame: Bounds<Pixels>) {}
     /// vue-native fork: keeps the window above normal windows. False where unsupported.
     fn vn_traffic_light_position(&self) -> Option<Point<Pixels>> {
         None
@@ -1747,6 +1750,7 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
         self.toggle_fullscreen();
     }
     fn vn_on_fullscreen_transition(&self, _callback: Box<dyn Fn(WindowFullscreenTransition)>) {}
+    fn vn_on_live_resize(&self, _callback: Box<dyn Fn(bool)>) {}
 
     fn vn_set_always_on_top(&self, _on: bool) -> bool {
         false

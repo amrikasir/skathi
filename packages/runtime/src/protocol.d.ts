@@ -130,7 +130,7 @@ type SkDispatcher = (
  * | `surfaceresize`           | width (px)   | height (px) | scale       | —          | —               |
  * | `surfaceready`            | frame width  | frame height | —          | —          | —               |
  * | `surfacelost`             | —            | —           | —           | —          | "cleared"/"device" |
- * | `surfacedisplaychange`    | headroom     | potential headroom | refresh Hz (0 ?) | SDR white nits (0 ?) | "hdr", "output-hdr", "vrr"/"fixed", space-separated |
+ * | `surfacedisplaychange`    | headroom     | potential headroom | refresh Hz (0 ?) | SDR white nits (0 ?) | "hdr", "hdr-capable"/"sdr-only", "output-hdr", "vrr"/"fixed", space-separated |
  * | transitionend             | elapsedTime  | —           | —           | —          | property name   |
  * | animation{start,end,cancel} | elapsedTime | —          | —           | —          | @keyframes name |
  * | copy / cut / paste        | —            | —           | —           | —          | —  (`data` is the DataTransfer) |
@@ -504,7 +504,7 @@ interface SkAppWindow extends EventTarget {
    */
   setProgressBar(options: { status?: SkProgressStatus; progress?: number }): void;
   /**
-   * Starts the system resize from an edge while the left button is held, as Tauri's; no effect on macOS. Without a
+   * Resizes the window from an edge while the left mouse button is held. Without a
    * direction, the edge nearest the pointer (a corner within 8 px of two edges). An unknown direction throws a `TypeError`.
    */
   startResizeDragging(direction?: SkResizeDirection): void;
@@ -522,6 +522,8 @@ interface SkAppWindow extends EventTarget {
   setMinSize(size: { width: number; height: number } | null): void;
   setMaxSize(size: { width: number; height: number } | null): void;
   setAspectRatio(ratio: number | null): void;
+  /** Resize from the start of a pinch. Defaults to null. Cancel gesturestart to leave a pinch to the page. */
+  pinchResize: { keepAspect?: boolean } | null;
   setTrafficLightPosition(position: { x: number; y: number } | null): void;
   setWindowButtonsVisible(visible: boolean, options?: { fade?: number }): void;
   getWindowButtonsRect(): SkWindowRect | null;

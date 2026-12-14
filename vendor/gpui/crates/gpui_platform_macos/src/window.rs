@@ -83,6 +83,7 @@ mod native_views;
 
 const WINDOW_STATE_IVAR: &CStr = c"windowState";
 mod player_chrome;
+mod resize_drag;
 
 mod surface_pacing;
 
@@ -512,6 +513,14 @@ unsafe fn build_window_class(name: &CStr, superclass: &AnyClass) -> *const AnyCl
             window_did_resize as extern "C" fn(_, Sel, *mut AnyObject),
         );
         decl.add_method(
+            sel!(windowWillStartLiveResize:),
+            resize_drag::will_start as extern "C" fn(_, Sel, *mut AnyObject),
+        );
+        decl.add_method(
+            sel!(windowDidEndLiveResize:),
+            resize_drag::did_end as extern "C" fn(_, Sel, *mut AnyObject),
+        );
+        decl.add_method(
             sel!(windowDidEndSheet:),
             player_chrome::sheet_ended as extern "C" fn(_, Sel, *mut AnyObject),
         );
@@ -802,6 +811,8 @@ struct MacWindowState {
     // construction are not queued for delivery to a callback registered later.
     last_visibility: Option<WindowVisibility>,
     resize_callback: Option<Box<dyn FnMut(Size<Pixels>, f32)>>,
+    live_resize_changed: Option<Rc<dyn Fn(bool)>>,
+    resize_drag: Option<resize_drag::Drag>,
     moved_callback: Option<Box<dyn FnMut()>>,
     display_changed_callback: Option<Box<dyn FnMut()>>,
     should_close_callback: Option<Box<dyn FnMut() -> bool>>,
@@ -1429,6 +1440,8 @@ impl MacWindow {
                 visibility_callback: None,
                 last_visibility: None,
                 resize_callback: None,
+                live_resize_changed: None,
+                resize_drag: None,
                 moved_callback: None,
                 display_changed_callback: None,
                 should_close_callback: None,
@@ -2504,6 +2517,7 @@ impl PlatformWindow for MacWindow {
             .spawn(async move {
                 let window = state.lock().native_window;
                 if_window_not_closed(closed, || unsafe {
+                    resize_drag::cancel(&state);
                     let _: () = msg_send![window, zoom: ptr::null_mut::<AnyObject>()];
                 })
             })
@@ -2600,6 +2614,7 @@ impl PlatformWindow for MacWindow {
                 if_window_not_closed(closed, || unsafe {
                     let zoomed: bool = msg_send![window, isZoomed];
                     if zoomed != maximized {
+                        resize_drag::cancel(&state);
                         let _: () = msg_send![window, zoom: ptr::null_mut::<AnyObject>()];
                     }
                 })
@@ -2633,6 +2648,7 @@ impl PlatformWindow for MacWindow {
     }
 
     fn vn_hide(&self) -> bool {
+        resize_drag::cancel(&self.0);
         player_chrome::will_hide(&self.0);
         let window = self.0.lock().native_window;
         unsafe {
@@ -2686,6 +2702,22 @@ impl PlatformWindow for MacWindow {
             })
             .detach();
         true
+    }
+
+    fn vn_set_gesture_frame(&self, frame: Bounds<Pixels>) {
+        // AppKit sends resize and move notifications synchronously. Release the lock first.
+        let window = self.0.lock().native_window().retain();
+        let Some(screen) = window.screen() else {
+            return;
+        };
+        let screen = screen.frame();
+        let left = screen.origin.x + frame.origin.x.to_f64();
+        let top = screen.origin.y + screen.size.height - frame.origin.y.to_f64();
+        let size = NSSize::new(frame.size.width.to_f64(), frame.size.height.to_f64());
+        window.setFrame_display(
+            NSRect::new(NSPoint::new(left, top - size.height), size),
+            false,
+        );
     }
 
     fn vn_traffic_light_position(&self) -> Option<Point<Pixels>> {
@@ -2861,6 +2893,10 @@ impl PlatformWindow for MacWindow {
 
     fn vn_on_fullscreen_transition(&self, callback: Box<dyn Fn(gpui::WindowFullscreenTransition)>) {
         self.0.lock().fullscreen_changed = Some(Rc::from(callback));
+    }
+
+    fn vn_on_live_resize(&self, callback: Box<dyn Fn(bool)>) {
+        self.0.lock().live_resize_changed = Some(Rc::from(callback));
     }
 
     fn vn_set_always_on_top(&self, on: bool) -> bool {
@@ -3349,9 +3385,14 @@ impl PlatformWindow for MacWindow {
         }
     }
 
+    fn start_window_resize(&self, edge: gpui::ResizeEdge) {
+        resize_drag::start(&self.0, edge);
+    }
+
     fn can_start_document_drag(&self) -> bool {
         let state = self.0.lock();
         state.document_drag.is_none()
+            && state.resize_drag.is_none()
             && state.last_left_mouse_down_event.is_some()
             && objc2_app_kit::NSEvent::pressedMouseButtons() & 1 != 0
     }
@@ -4133,8 +4174,15 @@ extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_event: *mut Any
     let window_state = unsafe { get_window_state(this) };
     let weak_window_state = Rc::downgrade(&window_state);
     let mut lock = window_state.as_ref().lock();
-    let window_height = lock.content_size().height;
     let native_event_type: NSEventType = unsafe { msg_send![native_event, type] };
+    if lock.resize_drag.is_some() {
+        drop(lock);
+        if resize_drag::handle_event(&window_state, native_event_type) {
+            return;
+        }
+        lock = window_state.lock();
+    }
+    let window_height = lock.content_size().height;
     match native_event_type {
         NSEventType::MouseEntered
             if !lock
@@ -4404,6 +4452,7 @@ extern "C" fn window_did_change_occlusion_state(this: &AnyObject, _: Sel, _: *mu
 
 extern "C" fn window_did_change_miniaturization(this: &AnyObject, _: Sel, _: *mut AnyObject) {
     if let Some(window_state) = hosted(this) {
+        resize_drag::cancel(&window_state);
         refresh_covered_window(&window_state);
     }
 }
@@ -4479,6 +4528,9 @@ fn report_fullscreen_to(
     window_state: &Rc<Mutex<MacWindowState>>,
     event: gpui::WindowFullscreenTransition,
 ) {
+    if matches!(event, gpui::WindowFullscreenTransition::Will(true)) {
+        resize_drag::cancel(window_state);
+    }
     let callback = window_state.lock().fullscreen_changed.clone();
     if let Some(callback) = callback {
         callback(event);
@@ -5093,8 +5145,13 @@ fn foreign_host_state(window: *mut AnyObject) -> Option<Rc<Mutex<MacWindowState>
 
 /// vue-native: what a window gpui did not create tells the GPUI window, by
 /// notification, so the embedding program's delegate stays its own.
-const FOREIGN_HOST_EVENTS: [(&str, fn(&Rc<Mutex<MacWindowState>>)); 9] = [
+const FOREIGN_HOST_EVENTS: [(&str, fn(&Rc<Mutex<MacWindowState>>)); 11] = [
     ("NSWindowDidMoveNotification", moved),
+    (
+        "NSWindowWillStartLiveResizeNotification",
+        resize_drag::started,
+    ),
+    ("NSWindowDidEndLiveResizeNotification", resize_drag::ended),
     ("NSWindowDidChangeScreenNotification", screen_changed),
     (
         "NSWindowDidChangeOcclusionStateNotification",
@@ -5217,6 +5274,7 @@ fn retarget(window_state: &Rc<Mutex<MacWindowState>>, window: *mut AnyObject) ->
     }
     let blurred_view = lock.blurred_view;
     drop(lock);
+    resize_drag::cancel(window_state);
     if let Some(blur_view) = blurred_view {
         // It rides along when the content view holding the GPUI view is moved;
         // the backdrop is shown in the window gpui created only.

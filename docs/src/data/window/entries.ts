@@ -127,8 +127,38 @@ const mainWindow = section("Main window", [
     syntax: "appWindow.setAspectRatio(ratio: number | null): void",
     notes: [
       "Use 16 / 9 for a widescreen player. A width in setBounds or setContentBounds drives the height. A height-only request drives the width. The native window frame and caption are accounted for separately.",
-      "The constraint applies during live resize on Windows and macOS, during interactive xdg-shell resize on Wayland. Fullscreen and maximization use the compositor’s dimensions. Pass null to release the lock.",
+      "The constraint applies during live resize on Windows and macOS and during interactive xdg-shell resize on Wayland. Fullscreen and full maximization use the compositor’s dimensions. Pass null to release the lock.",
+      "On Windows, vertical maximize and Snap layouts also respect the ratio. When you drag an edge, extra growth to preserve the ratio stops at the work area unless the window or the pointer already extends beyond it.",
     ],
+  },
+  {
+    slug: "pinch-resize",
+    name: "appWindow.pinchResize",
+    kind: "property",
+    summary: "Lets a pinch resize the main window about its centre.",
+    platforms: os(OK, OK, PART),
+    since: "Unreleased",
+    syntax: "appWindow.pinchResize: { keepAspect?: boolean } | null",
+    notes: [
+      "The default is `null`. Set `{}` to resize from the gesture’s starting frame and cumulative scale. The client keeps its starting aspect ratio and stops at size limits or the work area. With `keepAspect: false`, each axis can reach its limit independently. A ratio set with `setAspectRatio()` always applies.",
+      "The [options agreed in #344](https://github.com/argon-chat/skathi/issues/344#issuecomment-7534180961) exclude `margin` and `passModifiers`. The window can reach the work area’s edges. To reserve Alt or Option plus pinch for page zoom, call `preventDefault()` on `gesturestart` when `event.altKey` is true.",
+      "Cancelling `gesturestart` leaves the entire gesture to the page. A pinch that resizes the window still fires gesture events and skips the synthetic Ctrl+wheel. A Ctrl+mouse wheel always goes to the page.",
+      "The window fires `resizestart`, `resize` as its size changes and `resizeend` when the pinch ends or is cancelled. A fixed-size, maximized or fullscreen window leaves pinches to the page.",
+      "Skathi uses macOS trackpad magnification, Windows precision touchpad and two-finger touch gestures, and Linux pinch events where available. Wayland keeps control of the window’s position.",
+    ],
+    examples: [
+      {
+        title: "Reserve Alt or Option plus pinch for page zoom",
+        lang: "ts",
+        code: `${IMPORT}
+
+appWindow.pinchResize = {};
+addEventListener("gesturestart", event => {
+  if (event.altKey) event.preventDefault();
+});`,
+      },
+    ],
+    related: ["set-aspect-ratio", "set-min-size", "set-max-size", "event-movestart", "event-moveend"],
   },
   {
     slug: "set-window-buttons-visible",
@@ -1634,13 +1664,15 @@ interface ScreenDetailed extends Screen {
   readonly label: string;
   readonly isPrimary: boolean;
   readonly isInternal: boolean;
+  readonly hdrCapable: boolean | null;
   onchange;
 }`,
     returns: "A promise for the `ScreenDetails`, the same object on every call.",
     notes: [
       "Every rectangle is in the coordinates of `appWindow.getBounds()` and `setBounds()`, so a display's `left`/`top` and `availLeft`/`availTop` place a window on it directly. As in a browser, `0, 0` is the top-left corner of the primary display and y grows downward; a display left of or above it has negative `left` or `top`. On Windows the values are physical pixels divided by the main window's scale; on macOS they are points.",
       "`currentScreen` is the display the main window is on. `devicePixelRatio` is each display's own scale.",
-      "`screenschange` fires when a display is connected or removed, `currentscreenchange` when the main window moves to another display or that display changes, and a `ScreenDetailed`'s `change` when its own values do: a new resolution, scale or work area.",
+      "`hdrCapable` is a Skathi extension. It says whether the display supports HDR, even if Windows HDR is off. On macOS it reflects the screen's potential EDR headroom. It is `null` on Linux and wherever the platform cannot tell.",
+      "`screenschange` fires when a display is connected or removed, `currentscreenchange` when the main window moves to another display or that display changes, and a `ScreenDetailed`'s `change` when its own values change, including HDR support.",
       "`label` is the monitor's name (Windows: its EDID name, as in Display settings; macOS: `NSScreen.localizedName`). `isInternal` is `true` for a laptop's built-in panel.",
       "There is no permission prompt: a desktop app may read its displays.",
     ],
@@ -2268,7 +2300,7 @@ appWindow.addEventListener("move", () => {
       HOST_EVENT,
       "Each `movestart` is followed by exactly one `moveend`, and each `resizestart` by one `resizeend`. `resize` reports a size that has already changed, and cannot tell a drag from `setBounds()`. Starts fire before `resize` on both `window` and `appWindow`.",
       "Windows: at the press when it already says what it is (a sizing border, `startResizeDragging()`, `startDragging()`, an `app-region: drag` press), otherwise at the loop's first step. A loop that both moves and resizes (Alt+Space, then the arrow keys) fires both starts and both ends.",
-      "macOS: `resizestart` when a live resize from the window's edges begins, `movestart` when a drag from `startDragging()` or an `app-region: drag` area begins.",
+      "On macOS, dragging an edge or calling `startResizeDragging()` fires `resizestart`. A drag from `startDragging()` or an `app-region: drag` area fires `movestart`.",
       "Linux: when `startDragging()`, `startResizeDragging()`, `app-region: drag` or a resize edge hands the pointer to the compositor.",
     ],
     examples: [
@@ -2302,7 +2334,7 @@ appWindow.addEventListener("resizeend", () => (bar.hidden = false));`,
       HOST_EVENT,
       "After `startDragging()` the system runs its own move and the page gets no `pointerup`: this is the event that says the button is up. It fires once per drag, after the last `move` or `resize`, also when the window did not end up moving.",
       "Windows: every move and resize loop of the window, from the title bar, an edge, `app-region: drag`, `startDragging()` or `startResizeDragging()`, as `WM_EXITSIZEMOVE`. It ends what the loop started (see `movestart`): a resize, a move, or both. A loop that did neither ends as a `moveend`.",
-      "macOS: `moveend` after a drag started by `startDragging()` or an `app-region: drag` area, and `resizeend` when a live resize from the window's edges ends.",
+      "On macOS, `moveend` follows a drag started by `startDragging()` or an `app-region: drag` area. Releasing a resize grip or the window's edge fires `resizeend`.",
       "Linux: after `startDragging()`, `startResizeDragging()`, `app-region: drag` or a resize edge, at the first pointer movement over the window without a button held, which is when the compositor hands the pointer back.",
     ],
     examples: [
@@ -3659,8 +3691,9 @@ function grab(e: PointerEvent) {
     name: "appWindow.startResizeDragging()",
     kind: "method",
     summary: "Starts resizing the main window from one edge or corner with the mouse, from a `pointerdown` handler.",
-    platforms: os(OK, NO, OK),
+    platforms: all(OK),
     since: "0.9.0",
+    platformSince: { macos: "Unreleased" },
     syntax: "appWindow.startResizeDragging(direction?: string): void",
     params: [
       {
@@ -3673,7 +3706,8 @@ function grab(e: PointerEvent) {
     ],
     returns: "`undefined`. An unknown direction throws a `TypeError`.",
     notes: [
-      "It hands the press to the platform's window resize, which follows the mouse and ends when the user releases the button. The minimum and maximum size and the aspect ratio apply during it.",
+      "The edge follows the mouse until the user releases the button. The minimum and maximum size and the aspect ratio apply during the drag. Listen for `resizestart` and `resizeend` on `appWindow`.",
+      "On macOS, call it from a left-button press in the main window. Set a resize cursor on the grip so it also appears on a floating panel while another app is active.",
       "On Windows the resize starts after the handler returns, and the page keeps running while the window resizes. It needs the left button still held then; after a release it does nothing.",
       "On Windows a finger on a touch screen can start it too: the edge follows the finger until it lifts, within the same size limits, and the finger's contact ends with `pointercancel` when the resize begins.",
       'It is for resize strips the app draws inside its own edges, under `titleBarStyle: "hidden"`. See [Custom title bar](/guides/custom-title-bar/#resize-strips).',
@@ -3701,12 +3735,9 @@ ${IMPORT}
     ],
     edgeCases: [
       "A maximized or fullscreen window does not resize, and neither does one created with `resizable: false`.",
-      "From a pop-out, it resizes the main window, as `startDragging()` moves it.",
+      "It targets the main window. On macOS a press in a pop-out cannot start a resize of the main window.",
     ],
-    limitations: [
-      "macOS: it does nothing and logs an advisory once. AppKit has no call that starts a resize from inside the window; the window's own edges resize it.",
-    ],
-    related: ["start-dragging", "config-window-resizable"],
+    related: ["start-dragging", "config-window-resizable", "event-movestart", "event-moveend"],
   },
   {
     slug: "set-progress-bar",
