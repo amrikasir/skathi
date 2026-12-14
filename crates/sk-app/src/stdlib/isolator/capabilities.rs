@@ -45,11 +45,11 @@ pub(super) fn backend(
 
 fn unavailable(level: &str) -> Option<&'static str> {
     if !redjs::module_loader::source_available() {
-        return Some("This host was built without an interpreter and cannot run plugin source. Build it without no-interpreter to use isolates.");
+        return Some("This host was built without an interpreter and cannot run source loaded at run time. Build it without no-interpreter to use isolates.");
     }
     match level {
         "vm" => None,
-        "realm" if native_image() => Some("The app runs from a native image, whose VM runs no plugin source beside it. Use the \"vm\" level, which gives the isolate a VM of its own."),
+        "realm" if native_image() => Some("The app runs from a native image, whose VM runs no other source beside it. Use the \"vm\" level, which gives the isolate a VM of its own."),
         "realm" => None,
         "process" if !crate::isolator::enabled() => Some(if cfg!(feature = "c_api") {
             "Call skathi_run_isolate_helper_if_requested() first in main to enable process isolates."

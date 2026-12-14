@@ -1,79 +1,155 @@
 ---
 title: Skathi 0.13
-description: What happens when you resize a window with 1,000 rows, and when native SIMD kernels beat a JavaScript loop.
+metaTitle: "Skathi 0.13"
+description: Isolates that run code you did not write in a realm, a VM or a process of its own, Skathi hosted from C and .NET, native SIMD kernels for JavaScript, cheaper window resizes, a pinch that resizes the window, and Linux on Wayland alone.
 date: 2026-12-10
 draft: true
-tags: [release, css, performance, simd]
+tags: [release, isolates, embedding, dotnet, simd, performance, css, window]
+release:
+  version: "0.13.0"
+  platforms: Windows, macOS and Linux
+  install:
+    - label: New app
+      command: bun create skathi my-app
+    - label: Existing app
+      command: bun add @skathi-native/runtime@^0.13.0 && bun add -d @skathi-native/cli@^0.13.0
+    - label: Rust program
+      command: cargo add skathi@0.13.0
 ---
 
+import Aside from "../src/components/blog/Aside.astro";
 import BarChart from "../src/components/blog/BarChart.astro";
 import BatchChart from "../src/components/blog/BatchChart.astro";
+import Feature from "../src/components/blog/Feature.astro";
+import FeatureGrid from "../src/components/blog/FeatureGrid.astro";
+import Point from "../src/components/blog/Point.astro";
+import Points from "../src/components/blog/Points.astro";
 import timings from "../../benches/intrinsics/results/skathi-0-13.json";
 
-## Resizing a window with 1,000 rows
+0.12 gave your own code more threads. 0.13 is about code that is not yours: a plugin someone else wrote, a script a user typed, a snippet a model produced. It gets a world of its own, and only the doors you open.
 
-Give a button `width: 12vw` and it changes size as you drag the window edge. Previously that one rule made Skathi revisit the styles of all 1,005 elements in our list benchmark. Skathi now tracks which elements read a viewport unit. In this scene only the button needs a new style. The p95 time spent in the CSS cascade fell from 2.4–2.5 ms to about 0.1 ms.
+The rest of the release goes the other way, closer to the metal: Skathi hosted from C and .NET, SIMD loops you call from JavaScript, and a lot less work when a window changes size.
 
-Two other changes also help lists with no viewport units. Preparing a row for layout no longer requires walking its siblings again. Text that still fits on one line can reuse its measurement as the window grows or shrinks.
+<FeatureGrid label="What is new in 0.13">
+  <Feature icon="layers" title="Isolates" href="#isolates" tone="pink">
+    Code you did not write, in a realm, a VM or a process of its own, with grants you choose.
+  </Feature>
+  <Feature icon="plug" title="C and .NET hosts" href="#skathi-from-c-and-net" tone="blue">
+    A C library and a .NET SDK: typed C# modules, hot reload, NativeAOT.
+  </Feature>
+  <Feature icon="cpu" title="SIMD from JavaScript" href="#when-does-simd-beat-a-javascript-loop" tone="lilac">
+    `skathi:intrinsics`: whole batches in one native call, and kernels compiled to AVX2 or NEON.
+  </Feature>
+  <Feature icon="gauge" title="Cheaper resizes" href="#resizing-a-window-with-1000-rows" tone="yellow">
+    Viewport units, text and offscreen rows cost far less while a window edge moves.
+  </Feature>
+  <Feature icon="window" title="Windows by hand" href="#windows-by-hand" tone="pink">
+    A pinch that resizes the window, resize grips on macOS, and events for where a drag starts.
+  </Feature>
+  <Feature icon="terminal" title="sk payload" href="#a-look-inside-a-payload" tone="blue">
+    Read a packaged app's version and contents without running it.
+  </Feature>
+</FeatureGrid>
 
-<BarChart
-  title="Time between animation frames during resize"
-  unit="ms"
-  better="lower"
-  groups={[
-    {
-      label: "No viewport units",
-      bars: [
-        { label: "Before", value: 36.6 },
-        { label: "After", value: 24.3 },
-      ],
-    },
-    {
-      label: "One button at 12vw",
-      bars: [
-        { label: "Before", value: 39.8 },
-        { label: "After", value: 23.8 },
-      ],
-    },
-  ]}
-  caption="Windows x64 release builds on a Ryzen 9 9950X at scale 1. Each bar is the mean of two run-level p95s, with 40 warm-up steps and 120 measured steps per run."
-/>
+## Isolates
 
-The heavier flex scene has four text cells per row and 5,007 elements. With a viewport-relative heading, p95 frame duration in the native trace fell from 86.7 to 73.6 ms. The slowest frame in each capture was about 97 ms. That still exceeds the 16.7 ms available at 60 Hz.
+Sooner or later an app wants to run code it did not ship. Extensions. A user's macro. A formula in a cell. Something a model just wrote. Run it beside your own code and it can read every object you have.
 
-### Painting the text cells
+An isolate is a second JavaScript world with its own globals and nothing else. No `fetch`, no files, no `skathi:` modules, until you grant them:
 
-The glyph painter used to resolve the full text style for every glyph, even to find out that a cell had no background clipped to its text. It now looks up that brush and the clip once per line. A vertically clipped, single-run line with no wrapping or decorations can skip the foreground glyph walk. Shadows still get their own pass because an offscreen glyph can cast a visible shadow.
+```ts
+import { IsolateLevel, isolator } from "skathi:isolator";
 
-We isolated this change in four runs per build on the same flex scene. During width-only resize, p95 paint time fell from 10.9 to 8.6 ms and p95 frame duration from 65.5 to 63.0 ms. Height-only resize fell from 35.9 to 33.0 ms per frame at p95. Each figure is the median of the four run-level p95s.
+const sandbox = await isolator.create({
+  level: IsolateLevel.Moderate,
+  expose: { preferences: { locale: () => "en" } },
+  net: { fetch: ["https://api.example.com/v1/*"] },
+  limits: { memory: 32 * 1024 * 1024, taskTime: 250 },
+});
 
-Resizing both dimensions still produced long frames. Painting fell from 11.5 to 9.8 ms at p95, but frame duration at p95 went from 71.0 to 73.1 ms. The slowest frame across the four runs on the new build took 120.6 ms. We’re tracking the remaining [layout and resize work](https://github.com/argon-chat/skathi/issues/364).
+sandbox.define("main", userSource);
+const main = await sandbox.import("main");
+const result = await main.call("run", { rows: 3 });
+```
 
-### When offscreen rows return
+That script can call `locale()`, fetch from one API, use 32 MiB and run for 250 ms at a stretch. Nothing else.
 
-Two adjacent frames helped explain one of those spikes. The first built 1,159 elements. The next built all 5,007 as offscreen rows returned to layout. That 85.1 ms frame spent 21.5 ms reshaping 2,886 text lines. The following frame built the same 5,007 elements and shaped no new lines.
+### Three distances
 
-Each window now keeps recently evicted, width-independent glyph layouts in two generations with an estimated 2 MiB of shaping data per generation. A returning row can reuse its glyphs at a different width and wrap them for the space it actually receives. Changing the available fonts clears the cache. Retained text also reuses its measured lines, baseline and minimum content size while its text, style, font metrics and scale still match.
+How far the code stands from your app is one option:
 
-On the 1,000-row list, every both-axis run went from 2,907 shaping calls after warm-up to zero. Median run-level p95 for the Taffy phase fell from 22.0 to 11.9 ms. The full frame fell from 85.4 to 75.1 ms for both axes and from 87.8 to 70.8 ms for width alone. Height alone went from 43.0 to 46.2 ms. Changing only the heading’s opacity stayed near 6.3 ms.
+| Level               | Runs in                      | Good for                                                      |
+| ------------------- | ---------------------------- | ------------------------------------------------------------- |
+| `Low` (`"realm"`)   | the app's VM, on its thread  | many small scripts: formulas, rules. Up to 256 at once        |
+| `Moderate` (`"vm"`) | a VM and a thread of its own | the default: a stuck or hungry script stays off your thread   |
+| `Max` (`"process"`) | a helper process             | code that may crash or eat memory. The app starts another one |
 
-The longest both-axis frame still took 118.9 ms, up from 102.3 ms in this comparison. It shaped no text. A separate stress run with 3,000 rows also exceeded the shaping cache’s budget. Both-axis p95 fell from 244.7 to 178.0 ms, with 3,157 shaping calls across the measured frames. Those stress figures are from one run per build.
+`isolator.supports(level)` tells you what the host has before you create anything.
 
-We also timed synchronous Win32 resize calls from another process during the sizing loop. On 1,000 rows, the mean of two run-level p95s went from 174.0 to 141.3 ms per call. In a separate main-thread recording of the animation-frame sweep, a 93.1 ms frame spent 25.3 ms requesting layout, 15.8 ms painting, 12.8 ms building the native tree and 12.5 ms in Taffy. The D3D12 Present call accounted for 0.4 ms in that frame.
+### Doors you open
 
-### Resizing one axis at a time
+- **Your functions.** `expose` turns them into `host:` modules the code imports. Callbacks cross in both directions.
+- **Standard modules.** Text, time, binary, collections, TOML and the other pure ones, plus `skathi:image` with a memory budget.
+- **Files.** One file or one folder tree, for reading or for writing.
+- **Network.** `fetch`, `WebSocket` and TCP by URL pattern. Redirects have to match too, and private addresses are opt-in.
+- **Native modules.** Your embedder's `native:` modules, with the caller's identity passed to the handler.
+- **Limits.** A memory limit, a time limit per task and a byte budget for everything in flight. A script that runs past them is stopped, and `exited` says why.
 
-A height change leaves the width of a stretched row in a single flex column alone. If the row also keeps its own height, Skathi can carry its offscreen geometry forward. This works for fixed-height rows and simple rows whose text determines their height. All 1,000 rows stay mounted. Taffy also tracks which dimensions of the parent a flex container reads, including the inline size used to resolve percentage padding.
+### A home that stays
 
-On the 5,007-element scene, height-only p95 frame time fell from 41.4 to 17.6 ms. Layout requests fell from 8.9 to 2.0 ms and Taffy layout from 2.4 to 0.4 ms. The longest height-only frame on the new build took 22.5 ms. Resizing the width still took 66.2 ms at p95 (previously 68.1 ms), and changing both dimensions took 68.4 ms (previously 69.7 ms). The opacity-only control stayed at 6.3 ms. Figures are medians of six run-level p95s on the previous host and four on the final host.
+An isolate forgets everything when it ends. Give it a `partition` and it gets a place of its own for cookies, `localStorage`, IndexedDB and an HTTP cache:
 
-At 3,000 rows, one run per build put height-only p95 at 115.5 ms before and 29.7 ms after. Width-only p95 fell from 204.2 to 193.6 ms. Both axes together regressed from 175.3 to 201.9 ms. The final host spent 50.0 ms at p95 requesting layout and 38.2 ms in Taffy on that last sweep.
+```ts
+const session = await isolator.create({
+  level: IsolateLevel.Max,
+  partition: "account-1",
+  net: { fetch: ["https://api.example.com/*"], cookies: "own", cache: true },
+  storage: { local: true, indexedDB: true },
+});
+```
 
-Width changes exposed a stale rectangle. After narrowing the window, an offscreen cell styled with `width: 20%` still reported 143 px. Full layout gave 119 px. Skathi now runs the width-changing frame through layout before reusing offscreen geometry. A regression test compares rectangles and scroll height with full layout as the window changes size and returns to its starting dimensions.
+- **Never the app's.** Not its cookie jar, not its storage, not its cache.
+- **One per account.** Two partitions are two signed-in sessions of the same service, side by side.
+- **Yours to manage.** `isolator.partition(id)` reads and edits cookies and local storage, reports `usage()` and clears or deletes the lot.
 
-We also tried collecting pending native sizes on a Win32 timer when a frame exceeded the display budget. On the same layout implementation, p95 synchronous `SetWindowPos` latency was 170.7 ms with ordinary delivery and 145.4 ms with the timer. But the p95 interval between draws increased from 75.9 to 79.1 ms. The previous PR build had measured 127.2 ms per call and 75.5 ms between draws. These are medians of two run-level p95s per build. We dropped the timer experiment because fewer draws did not produce smoother frames.
+`sk isolates` lists the isolates of a running app with their grants, limits and partition sizes. The [Isolates guide](/guides/isolates/) has every grant and every number.
 
-The [benchmark results](https://github.com/argon-chat/skathi/tree/master/benches/comparison/results/2026-12-10) include the per-run percentiles and timing for each rendering phase.
+## Skathi from C and .NET
+
+Until now, hosting Skathi inside your own program meant writing Rust. 0.13 adds two more ways in.
+
+**A C library.** The releases now carry the engine as a shared library with a C header. Your program keeps its `main` and its command line, starts Skathi, and registers native modules through the C ABI: functions, events, and promises you can settle from any thread.
+
+**A .NET SDK.** `Skathi.Hosting` plugs the engine into the Generic Host, so the UI runs in the same process as your services:
+
+```csharp
+using Skathi;
+
+var builder = SkathiApplication.CreateBuilder(args);
+builder.Skathi.Module<Counter>()
+    .PayloadFile(Path.Combine(AppContext.BaseDirectory, "app.skpk"));
+return await builder.Build().RunAsync();
+
+[SkathiModule("counter")]
+sealed partial class Counter
+{
+    [SkathiFunction]
+    public static int Twice(int value) => checked(value * 2);
+}
+```
+
+```ts
+import { twice } from "native:counter";
+```
+
+- **One signature, two languages.** A source generator writes the C# callbacks and the TypeScript declarations from the same method. Nullability comes along.
+- **Your services, injected.** Handlers resolve from the host's container. Tasks get cancelled when the page or an isolate goes away.
+- **`sk dev` knows a managed host.** `sk types --exe` reads the declarations without starting the app, and a Vue or Svelte edit updates the running window.
+- **Live JavaScript from C#.** Call the page's functions, expose managed classes, exchange promises and typed arrays.
+- **Buffers, files and frames.** `NativeBuffer` for edits in place, disk-backed `File` objects, pixels into an `<sk-surface>`.
+- **Ships either way.** Framework-dependent, or compiled with NativeAOT, on Windows x64, Linux x64 and arm64, and Apple silicon.
+
+The [.NET host guide](/embedding/dotnet/) starts from a counter sample that needs no JavaScript tools and no Rust.
 
 ## When does SIMD beat a JavaScript loop?
 
@@ -302,3 +378,189 @@ To repeat the scalar and double-precision benchmarks, pass the path to a release
 bun benches/intrinsics/bench.ts --host target/x86_64-pc-windows-msvc/release/sk-app.exe --kernel scaleBias --runs 5
 bun benches/intrinsics/bench.ts --host target/x86_64-pc-windows-msvc/release/sk-app.exe --kernel squaredDistanceF64 --runs 5
 ```
+
+## Resizing a window with 1,000 rows
+
+Give a button `width: 12vw` and it changes size as you drag the window edge. Previously that one rule made Skathi revisit the styles of all 1,005 elements in our list benchmark. Skathi now tracks which elements read a viewport unit. In this scene only the button needs a new style. The p95 time spent in the CSS cascade fell from 2.4–2.5 ms to about 0.1 ms.
+
+Two other changes also help lists with no viewport units. Preparing a row for layout no longer requires walking its siblings again. Text that still fits on one line can reuse its measurement as the window grows or shrinks.
+
+<BarChart
+  title="Time between animation frames during resize"
+  unit="ms"
+  better="lower"
+  groups={[
+    {
+      label: "No viewport units",
+      bars: [
+        { label: "Before", value: 36.6 },
+        { label: "After", value: 24.3 },
+      ],
+    },
+    {
+      label: "One button at 12vw",
+      bars: [
+        { label: "Before", value: 39.8 },
+        { label: "After", value: 23.8 },
+      ],
+    },
+  ]}
+  caption="Windows x64 release builds on a Ryzen 9 9950X at scale 1. Each bar is the mean of two run-level p95s, with 40 warm-up steps and 120 measured steps per run."
+/>
+
+The heavier flex scene has four text cells per row and 5,007 elements. With a viewport-relative heading, p95 frame duration in the native trace fell from 86.7 to 73.6 ms. The slowest frame in each capture was about 97 ms. That still exceeds the 16.7 ms available at 60 Hz.
+
+### Painting the text cells
+
+The glyph painter used to resolve the full text style for every glyph, even to find out that a cell had no background clipped to its text. It now looks up that brush and the clip once per line. A vertically clipped, single-run line with no wrapping or decorations can skip the foreground glyph walk. Shadows still get their own pass because an offscreen glyph can cast a visible shadow.
+
+We isolated this change in four runs per build on the same flex scene. During width-only resize, p95 paint time fell from 10.9 to 8.6 ms and p95 frame duration from 65.5 to 63.0 ms. Height-only resize fell from 35.9 to 33.0 ms per frame at p95. Each figure is the median of the four run-level p95s.
+
+Resizing both dimensions still produced long frames. Painting fell from 11.5 to 9.8 ms at p95, but frame duration at p95 went from 71.0 to 73.1 ms. The slowest frame across the four runs on the new build took 120.6 ms. We’re tracking the remaining [layout and resize work](https://github.com/argon-chat/skathi/issues/364).
+
+### When offscreen rows return
+
+Two adjacent frames helped explain one of those spikes. The first built 1,159 elements. The next built all 5,007 as offscreen rows returned to layout. That 85.1 ms frame spent 21.5 ms reshaping 2,886 text lines. The following frame built the same 5,007 elements and shaped no new lines.
+
+Each window now keeps recently evicted, width-independent glyph layouts in two generations with an estimated 2 MiB of shaping data per generation. A returning row can reuse its glyphs at a different width and wrap them for the space it actually receives. Changing the available fonts clears the cache. Retained text also reuses its measured lines, baseline and minimum content size while its text, style, font metrics and scale still match.
+
+On the 1,000-row list, every both-axis run went from 2,907 shaping calls after warm-up to zero. Median run-level p95 for the Taffy phase fell from 22.0 to 11.9 ms. The full frame fell from 85.4 to 75.1 ms for both axes and from 87.8 to 70.8 ms for width alone. Height alone went from 43.0 to 46.2 ms. Changing only the heading’s opacity stayed near 6.3 ms.
+
+The longest both-axis frame still took 118.9 ms, up from 102.3 ms in this comparison. It shaped no text. A separate stress run with 3,000 rows also exceeded the shaping cache’s budget. Both-axis p95 fell from 244.7 to 178.0 ms, with 3,157 shaping calls across the measured frames. Those stress figures are from one run per build.
+
+We also timed synchronous Win32 resize calls from another process during the sizing loop. On 1,000 rows, the mean of two run-level p95s went from 174.0 to 141.3 ms per call. In a separate main-thread recording of the animation-frame sweep, a 93.1 ms frame spent 25.3 ms requesting layout, 15.8 ms painting, 12.8 ms building the native tree and 12.5 ms in Taffy. The D3D12 Present call accounted for 0.4 ms in that frame.
+
+### Resizing one axis at a time
+
+A height change leaves the width of a stretched row in a single flex column alone. If the row also keeps its own height, Skathi can carry its offscreen geometry forward. This works for fixed-height rows and simple rows whose text determines their height. All 1,000 rows stay mounted. Taffy also tracks which dimensions of the parent a flex container reads, including the inline size used to resolve percentage padding.
+
+On the 5,007-element scene, height-only p95 frame time fell from 41.4 to 17.6 ms. Layout requests fell from 8.9 to 2.0 ms and Taffy layout from 2.4 to 0.4 ms. The longest height-only frame on the new build took 22.5 ms. Resizing the width still took 66.2 ms at p95 (previously 68.1 ms), and changing both dimensions took 68.4 ms (previously 69.7 ms). The opacity-only control stayed at 6.3 ms. Figures are medians of six run-level p95s on the previous host and four on the final host.
+
+At 3,000 rows, one run per build put height-only p95 at 115.5 ms before and 29.7 ms after. Width-only p95 fell from 204.2 to 193.6 ms. Both axes together regressed from 175.3 to 201.9 ms. The final host spent 50.0 ms at p95 requesting layout and 38.2 ms in Taffy on that last sweep.
+
+Width changes exposed a stale rectangle. After narrowing the window, an offscreen cell styled with `width: 20%` still reported 143 px. Full layout gave 119 px. Skathi now runs the width-changing frame through layout before reusing offscreen geometry. A regression test compares rectangles and scroll height with full layout as the window changes size and returns to its starting dimensions.
+
+We also tried collecting pending native sizes on a Win32 timer when a frame exceeded the display budget. On the same layout implementation, p95 synchronous `SetWindowPos` latency was 170.7 ms with ordinary delivery and 145.4 ms with the timer. But the p95 interval between draws increased from 75.9 to 79.1 ms. The previous PR build had measured 127.2 ms per call and 75.5 ms between draws. These are medians of two run-level p95s per build. We dropped the timer experiment because fewer draws did not produce smoother frames.
+
+The [benchmark results](https://github.com/argon-chat/skathi/tree/master/benches/comparison/results/2026-12-10) include the per-run percentiles and timing for each rendering phase.
+
+## Windows by hand
+
+A few things a window could not do with your fingers, or could not tell you about.
+
+**Pinch to resize.** A mini player wants to grow when you spread two fingers on it. One line:
+
+```ts
+import { appWindow } from "skathi:app";
+
+appWindow.pinchResize = {};
+```
+
+The window scales about its centre, keeps its shape, and stops at its size limits and the edges of the work area. It works with a macOS trackpad, a Windows precision touchpad and two fingers on a touch screen. Cancel `gesturestart` and the pinch is the page's again, say to keep Alt plus pinch for zooming a picture. [`appWindow.pinchResize`](/window-api/pinch-resize/)
+
+**Resize grips on macOS.** [`startResizeDragging()`](/window-api/start-resize-dragging/) used to do nothing there. It now follows the mouse from your own strips, as on Windows and Linux. That matters for a floating panel: AppKit hides its resize cursors while another app is active, and your strips keep theirs.
+
+**Where a drag begins.** `moveend` and `resizeend` had no partners. Now there are [`movestart` and `resizestart`](/window-api/event-movestart/), each followed by exactly one end:
+
+```ts
+appWindow.addEventListener("resizestart", () => (controls.hidden = true));
+appWindow.addEventListener("resizeend", () => (controls.hidden = false));
+```
+
+**To the front, quietly.** `focus({ keyboard: false })` on an [`SkWindow`](/window-api/sk-window-focus/) raises a pop-out without activating the app. The user keeps typing where they were.
+
+**A ratio that holds.** On Windows, a window with an aspect ratio keeps it through Snap layouts and a double-click on the top or bottom border. An edge drag no longer grows it off the screen.
+
+**Can this display do HDR?** `hdrCapable` on a `ScreenDetailed`, and in `surfacedisplaychange`, says so even while HDR is switched off. Handy for an "enable HDR" hint.
+
+## A look inside a payload
+
+A packaging script used to regex its way through an archive to learn an app's version. `sk payload` reads it properly, from an `app.skpk` or from a packaged exe or `.app`:
+
+```sh
+sk payload info app.skpk --expect-version 2.1.0 --workload target/release/player.exe
+sk payload view
+```
+
+- **`info`** prints the name, the app's version, the Skathi that built it and whether an AOT image is inside. `--json` for scripts.
+- **`--expect-version` and `--workload`** exit with 1 on a mismatch, so a wrong payload stops the pipeline, not the user.
+- **`view`** lists every entry by size, with a share per kind, and verifies each checksum.
+
+## Small things that add up
+
+- **Menus say why they closed.** `close` on [`SkContextMenu`](/elements/sk-context-menu/) and `SkSubmenu` now carries a reason: `select`, `escape`, `outside`, `blur` and five more. A handler that ignores the argument works as before.
+- **Lottie speaks up.** A file that fails to load fires `error` on the [element](/elements/lottie/). Each expression gets 8 ms; one that runs over stops its animation, reports the same `error`, and leaves the others playing.
+- **`Runtime.isAot()` from the first line.** It is `true` as soon as the entry module of a native image starts, so a guard at the top of the file really guards.
+- **`sk check` and Svelte.** An AOT build no longer stops on Svelte's dev-only array patches, which the production bundle does not contain.
+- **Slang's own attributes.** A `window.gpu` shader can use Slang's `[shader]` and `[numthreads]` as written. Problems with a workgroup size are reported at the struct or the function that has them.
+- **`skathi:intrinsics` in workers.** Transfer a buffer to a worker, run a kernel over it there, transfer it back.
+- **Two data folders, two instances.** A host started twice with different data folders runs two copies. The single-instance key follows the folder.
+
+## For embedders
+
+<Points label="Changes for embedders">
+<Point icon="plug" title="C engines in the release" tag="C ABI" tone="blue">
+
+Each desktop release carries an opt-in shared library with its header. Native modules register through it with synchronous functions, events and promises settled by ID from any thread.
+
+</Point>
+<Point icon="monitor" title="HDR capability" tag="Window" tone="lilac">
+
+The display report tells you whether the screen can show HDR independently of the active mode. It stays unknown where the platform cannot tell.
+
+</Point>
+<Point icon="layers" title="Isolates in your host" tag="Rust" tone="pink">
+
+Call `skathi::isolator::run_helper_if_requested()` first in a custom `main` to allow the process level. `skathi::isolate_partition(id)` opens a partition, and a handler that takes `skathi::Caller` learns which isolate called.
+
+</Point>
+<Point icon="package" title="gpui is part of Skathi" tag="gpui" tone="yellow">
+
+The gpui fork is vendored as plain source and published as 0.13 packages from the Skathi repository, in 19 crates, down from 26. Resources load through an async `ResourceLoader` hook, and gpui has no HTTP client dependency.
+
+</Point>
+</Points>
+
+## Fixes worth knowing
+
+- **A removed element's animation stops.** An infinite CSS animation on an element taken out of the page kept the window drawing every frame. It no longer does.
+- **`flex: 1` items in a content-sized column** keep their own heights. A one-line item could stand as tall as its wrapped siblings, and shrink back on hover.
+- **A pinch after a key press** reaches the element under the pointer. Option plus pinch, or a pinch right after a shortcut, used to be dropped until the pointer moved.
+- **`cursor: none` on macOS** hides the pointer at once, not after the next key press.
+- **Context menus on macOS** take a click from a click-through mouse tool. The menu used to close under it.
+- **Video on Linux** no longer crashes on GStreamer older than 1.24.9.
+- **Lottie images.** An embedded image in a format Skathi cannot read is skipped, and the rest of the animation plays.
+- **Diagonal resize cursors on macOS 15** and later come from public AppKit.
+- **A serial port that fails mid-read** is reported closed before any pending call hears the driver error.
+
+<Aside kind="warning" title="What 0.13 does not do yet">
+
+- **Isolates draw nothing.** An isolate computes and talks to the app. Elements and windows stay with the app.
+- **No OS sandbox around the helper.** A `Max` helper runs with the user's OS permissions. The boundary is Skathi's grants, plus a process of its own.
+- **`Low` under AOT.** An app running from a native image has no `Low` level. `Moderate` works there.
+- **`Max` in two places.** It is unavailable inside the macOS App Sandbox and in an app embedded through the C interface.
+- **Isolates from a worker.** `skathi:isolator` is on the page for now.
+- **Smooth resizes of very large lists.** Resizing both axes of a 1,000-row flex list still produces long frames. We are [working through it](https://github.com/argon-chat/skathi/issues/364).
+
+</Aside>
+
+## Upgrading
+
+Run the commands at the top of this post and `bunx sk check`. The prebuilt hosts and the full changelog are in the [GitHub release](https://github.com/argon-chat/skathi/releases/tag/v0.13.0).
+
+An app written for 0.12 builds as it is. These can change what you see:
+
+- **Linux is Wayland only.** The X11 backend is gone, along with what only it did, such as the urgency hint behind `window.focus()`.
+- **Windows renders with Direct3D 12.** The Direct3D 11 renderer it fell back to is gone, and textures from a Direct3D 11 producer still present. In a Rust host, remove `native-dx12` from the feature list: there is nothing left to switch.
+- **`startResizeDragging()` works on macOS.** If you called it on every platform and relied on macOS ignoring it, it now resizes.
+- **An SVG's `<image>` reads less.** Images inside an SVG resolve to the app's own assets and inline `data:` only. An SVG from disk, a blob or the network cannot pull in a file beside it.
+- **Lottie assets must be embedded.** An animation that points at external image or font files is refused. Embed them in the JSON.
+- **Single-instance keys changed for explicit data folders.** A host that sets `data_dir` gets a key from that folder. A 0.12 copy and a 0.13 copy on the same folder do not count as one instance.
+- **Rust hosts: new enum variants.** `Error::InstanceId` is new, and redjs's `Source` and `http::ErrorKind` are non-exhaustive now. Add a wildcard arm where you match them.
+- **gpui directly.** `HttpClient` is replaced by `ResourceLoader`, and the X11, web and Direct3D 11 features no longer exist.
+
+## Thank you
+
+That's 0.13. A good half of it started as issues people filed while building real things: the pinch, the resize grips, the menu reasons, the payload reader. Thank you for those.
+
+If something trips you up, or you wish isolates did one more thing, [open an issue](https://github.com/argon-chat/skathi/issues) and tell us. Happy building!

@@ -30,7 +30,7 @@ export type { Category, StdEntry };
 
 export const categoryNotes: Readonly<Partial<Record<Category, string>>> = {
   "skathi:isolator":
-    "Run plugin modules in a separate JavaScriptCore VM. See [Plugin isolates](/guides/isolates/) for grants, calls, transport and limits.",
+    "Run code apart from the app, in a realm, a VM or a process of its own, with only the access you grant. See [Isolates](/guides/isolates/) for levels, grants, messages and limits.",
   "skathi:app":
     "Ending and restarting the app and reading its version, and the `app*` objects for the desktop around it: windows, tray, hotkeys, storage, the shell and the rest. Their rows open their pages in the [App API](/app-api/) and [Window API](/window-api/) references.",
   "skathi:runtime":
