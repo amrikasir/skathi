@@ -31,7 +31,7 @@ struct State {
 
 pub(super) struct Vm {
     id: u64,
-    app: ContextId,
+    app: Arc<super::AppQueue>,
     budget: Arc<Budget>,
     task_time: Option<Duration>,
     state: Mutex<State>,
@@ -39,6 +39,9 @@ pub(super) struct Vm {
 }
 
 impl sk_runtime::redjs::webapi::isolate::ByteBudget for Vm {
+    fn held_bytes(&self) -> usize {
+        self.budget.held()
+    }
     fn reserve(&self, bytes: usize) -> bool {
         if self.budget.reserve(bytes) {
             return true;
@@ -81,7 +84,7 @@ impl Vm {
     ) -> Arc<Self> {
         Arc::new(Self {
             id,
-            app,
+            app: super::AppQueue::for_owner(app),
             budget,
             task_time,
             state: Mutex::default(),
@@ -89,12 +92,14 @@ impl Vm {
         })
     }
 
-    fn launch(self: Arc<Self>, grants: Grants) -> Result<(), String> {
+    fn launch(self: Arc<Self>, grants: Grants) -> Result<(), StartError> {
         THREADS
             .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 (n < MAX_THREADS).then_some(n + 1)
             })
-            .map_err(|_| "The host already has 16 active Moderate isolates".to_string())?;
+            .map_err(|_| {
+                StartError::Full("The host already has 16 active Moderate isolates".into())
+            })?;
         let slot = ThreadSlot;
         #[cfg(feature = "storages")]
         let disk = grants.storage.disk.clone();
@@ -131,7 +136,7 @@ impl Vm {
             self.end(Exit::Crashed, failure);
         })
         .map(|_| ())
-        .map_err(|e| format!("The isolate thread could not start: {e}"))
+        .map_err(|e| StartError::Failed(format!("The isolate thread could not start: {e}")))
     }
 
     fn notify(&self, frame: Frame) {
@@ -288,6 +293,10 @@ impl Drop for Cleanup {
 }
 
 impl Backend for Vm {
+    fn address_refused(&self, name: &str, address: std::net::SocketAddr) {
+        super::binding::address_refused(&self.app, self.id, name, address);
+    }
+
     fn running(&self, active: bool) {
         Vm::running(self, active);
     }
@@ -298,7 +307,7 @@ impl Backend for Vm {
     ) -> Result<u64, u64> {
         unsafe { sk_runtime::redjs::webapi::serialize::deserialize(g, data) }
     }
-    fn start(self: Arc<Self>, grants: Grants) -> Result<(), String> {
+    fn start(self: Arc<Self>, grants: Grants) -> Result<(), StartError> {
         self.launch(grants)
     }
     fn send(&self, to_app: bool, mut envelope: Envelope) -> bool {
@@ -314,10 +323,19 @@ impl Backend for Vm {
         if state.exit.is_some() && !matches!(envelope.frame, Frame::Exit(_) | Frame::Failed(_)) {
             return false;
         }
-        let target = if to_app { Some(self.app) } else { state.target };
+        let target = if to_app {
+            Some(self.app.id)
+        } else {
+            state.target
+        };
         let id = self.id;
         target.is_some_and(|target| {
-            messaging::run_on(target, move |g| super::deliver(g, id, envelope))
+            let deliver = move |g| super::deliver(g, id, envelope);
+            if to_app {
+                self.app.post(deliver)
+            } else {
+                messaging::run_on(target, deliver)
+            }
         })
     }
 
