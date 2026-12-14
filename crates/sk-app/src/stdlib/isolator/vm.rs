@@ -336,6 +336,9 @@ impl Backend for Vm {
     fn address_refused(&self, name: &str, address: std::net::SocketAddr) {
         super::binding::address_refused(&self.app, self.id, name, address);
     }
+    fn certificate_refused(&self, origin: &str, fingerprint: &str) {
+        super::binding::certificate_refused(&self.app, self.id, origin, fingerprint);
+    }
 
     fn running(&self, active: bool) {
         Vm::running(self, active);

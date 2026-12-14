@@ -190,6 +190,32 @@ For raw sockets, list `skathi:network` and grant `net.tcp`. Each rule must fit i
 
 `fetch` and `WebSocket` connect directly, in the app and in every isolate. They ignore system proxy settings and the `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY` variables. If a service has to go through a proxy, expose a function that calls it with your own client.
 
+### Certificate pins
+
+An isolate has no access to the app's [certificate pins](/std/certificate-pins/). Give it the SHA-256 fingerprint of the server's DER leaf certificate in `net.pins`. Read the fingerprint on the server with `openssl x509 -in server.pem -noout -fingerprint -sha256`. Use the 64 hex digits, with or without the colons. For a certificate change, give an array containing both verified fingerprints.
+
+```ts
+const origin = "https://192.168.1.20:8443";
+const media = await isolator.create({
+  net: {
+    fetch: [origin + "/library/*"],
+    pins: { [origin]: verifiedFingerprint },
+  },
+});
+```
+
+A match replaces the system's chain, expiry and hostname checks for this exact scheme, host and port. Even a publicly trusted certificate fails if its fingerprint differs. Each redirect uses the destination's rules. Give WebSockets their own `wss://` origin. Creation rejects a pin outside the fetch and WebSocket patterns. Paths and private address rules still apply. A pin grants no socket access.
+
+At every level the app can listen for a trusted `network` event on the isolate handle. Subscribe before starting the request. The isolate sees only a connection failure. Its console and messages cannot generate this event. Skathi sends neither the report nor its fingerprint to logs or diagnostics. Your app controls whether to share it.
+
+```ts
+media.onnetwork = (event) => {
+  if (event.kind === "certificate-refused") showCertificateForReview(event.origin, event.fingerprint);
+};
+```
+
+Delivery is asynchronous and a full host notification queue can drop reports. A pin mismatch reports the leaf from that handshake. When Skathi recognizes a certificate verification error and the platform supplies no leaf, it can retry the same permitted IP address and port without another DNS lookup. This diagnostic handshake has at most 500 ms within the remaining connection budget. It sends no request and may see a different certificate. If it fails, the original error stands and the fingerprint may be absent. Verify the fingerprint independently before granting it.
+
 ## Images
 
 Grant `skathi:image` in `modules` to decode, resize and encode images at every level.

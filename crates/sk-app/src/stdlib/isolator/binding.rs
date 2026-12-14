@@ -490,6 +490,29 @@ pub(super) fn address_refused(
     address: std::net::SocketAddr,
 ) {
     let name = name.to_owned();
+    network_event(app, id, move |g, event| unsafe {
+        define(g, event, "kind", js_string(g, "address-refused"), 1 | 4);
+        define(g, event, "host", js_string(g, &name), 1 | 4);
+        define(
+            g,
+            event,
+            "address",
+            js_string(g, &address.ip().to_string()),
+            1 | 4,
+        );
+        define(g, event, "port", enc_f64(address.port() as f64), 1 | 4);
+    });
+}
+pub(super) fn certificate_refused(app: &Arc<AppQueue>, id: u64, origin: &str, fingerprint: &str) {
+    let origin = origin.to_owned();
+    let fingerprint = fingerprint.to_owned();
+    network_event(app, id, move |g, event| unsafe {
+        define(g, event, "kind", js_string(g, "certificate-refused"), 1 | 4);
+        define(g, event, "origin", js_string(g, &origin), 1 | 4);
+        define(g, event, "fingerprint", js_string(g, &fingerprint), 1 | 4);
+    });
+}
+fn network_event(app: &Arc<AppQueue>, id: u64, fill: impl FnOnce(G, u64) + Send + 'static) {
     app.post(move |g| {
         let Some(e) = endpoint(id) else { return };
         if e.context != g as usize || e.backend.revoked() {
@@ -501,16 +524,7 @@ pub(super) fn address_refused(
         };
         unsafe {
             let event = events::new_trusted_event(g, "network");
-            define(g, event, "kind", js_string(g, "address-refused"), 1 | 4);
-            define(g, event, "host", js_string(g, &name), 1 | 4);
-            define(
-                g,
-                event,
-                "address",
-                js_string(g, &address.ip().to_string()),
-                1 | 4,
-            );
-            define(g, event, "port", enc_f64(address.port() as f64), 1 | 4);
+            fill(g, event);
             events::dispatch(g, target, event);
         }
     });

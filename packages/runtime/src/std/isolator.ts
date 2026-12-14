@@ -15,6 +15,8 @@ export interface StorageGrant {
 export interface NetGrant {
   /** URLPattern strings for HTTP(S) requests, including redirect destinations. */
   fetch?: readonly string[];
+  /** SHA-256 leaf certificate fingerprints for granted HTTPS and WSS origins. */
+  pins?: Readonly<Record<string, string | readonly string[]>>;
   cache?: QuotaGrant;
   /** A private jar for granted fetch and WebSocket requests. Defaults to "none". */
   cookies?: "none" | "own";
@@ -139,12 +141,16 @@ export interface IsolateMemory {
   process?: number;
 }
 
-export interface IsolateNetworkEvent extends Event {
-  readonly kind: "address-refused";
-  readonly host: string;
-  readonly address: string;
-  readonly port: number;
-}
+export type IsolateNetworkEvent = Event &
+  (
+    | {
+        readonly kind: "address-refused";
+        readonly host: string;
+        readonly address: string;
+        readonly port: number;
+      }
+    | { readonly kind: "certificate-refused"; readonly origin: string; readonly fingerprint: string }
+  );
 
 declare class NativeIsolate extends EventTarget {
   private constructor();

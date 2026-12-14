@@ -137,6 +137,7 @@ pub(super) enum StartError {
 }
 
 pub(super) trait Backend: Send + Sync {
+    fn certificate_refused(&self, origin: &str, fingerprint: &str);
     fn address_refused(&self, name: &str, address: std::net::SocketAddr);
     fn message_bytes(&self, n: usize, _: usize) -> usize {
         size_of::<Envelope>().saturating_add(n)

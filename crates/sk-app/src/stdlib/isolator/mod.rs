@@ -96,6 +96,7 @@ struct FsGrant {
 struct NetGrant {
     fetch: Option<Vec<String>>,
     websocket: Option<Vec<String>>,
+    pins: Vec<(String, Vec<String>)>,
     tcp: Vec<String>,
     cookies: bool,
     #[serde(skip)]
@@ -107,12 +108,16 @@ impl NetGrant {
         &mut self,
         jar: Option<Arc<dyn isolate::network::NetworkCookies>>,
     ) -> Result<(), String> {
-        if self.fetch.is_some() || self.websocket.is_some() {
-            self.policy = Some(isolate::network::NetworkPolicy::with_cookies(
+        if self.fetch.is_some() || self.websocket.is_some() || !self.pins.is_empty() {
+            let mut policy = isolate::network::NetworkPolicy::with_cookies(
                 self.fetch.as_deref(),
                 self.websocket.as_deref(),
                 jar,
-            )?);
+            )?;
+            if !self.pins.is_empty() {
+                policy.bind_pins(&self.pins)?;
+            }
+            self.policy = Some(policy);
         }
         Ok(())
     }
@@ -306,6 +311,12 @@ impl Endpoint {
         let g = c.raw();
         let network = grants.net.policy.take();
         if let Some(policy) = &network {
+            let backend = Arc::downgrade(&vm);
+            policy.on_certificate_refused(move |origin, fingerprint| {
+                if let Some(backend) = backend.upgrade() {
+                    backend.certificate_refused(origin, fingerprint);
+                }
+            })?;
             let backend = Arc::downgrade(&vm);
             policy.on_address_refused(move |name, address| {
                 if let Some(backend) = backend.upgrade() {
