@@ -1072,7 +1072,8 @@ const structuredData = {
             break or slow down under AOT, and how much of it is typed.
           </p>
           <p slot="foot" class="aot-note">
-            Windows x64 for now, and experimental. Without <code>--aot</code>, the same app runs on JavaScriptCore.
+            Windows x64 and Apple silicon for now, and experimental. Without <code>--aot</code>, the same app runs on
+            JavaScriptCore.
           </p>
           <ol slot="aside" class="pipeline" aria-label="How an AOT build is made" data-grow>
             <li>
@@ -1149,11 +1150,13 @@ const structuredData = {
           <p>
             A <code>pub fn</code> returns its value inside the call, a <code>#[task]</code> runs on a worker and returns a
             promise, and events reach <code>on</code> from any thread. <code>sk types --exe</code> asks your exe for its modules
-            and writes the app's <code>.d.ts</code>, so a renamed field fails the type check, not a user.
+            and writes the app's <code>.d.ts</code>, so a renamed field fails the type check, not a user. Not writing
+            Rust? The same engine ships as a C library and as a .NET SDK with typed C# modules.
           </p>
           <Fragment slot="foot">
             <a class="text-link" href="/embedding/overview/">Embedding guide<Icon name="arrow" size={14} /></a>
             <a class="text-link" href="/embedding/native-modules/">Native modules<Icon name="arrow" size={14} /></a>
+            <a class="text-link" href="/embedding/dotnet/">.NET host<Icon name="arrow" size={14} /></a>
           </Fragment>
         </SectionIntro>
 
