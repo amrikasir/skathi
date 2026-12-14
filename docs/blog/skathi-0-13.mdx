@@ -220,7 +220,7 @@ We timed the same length calculation [directly in Rust](https://github.com/argon
   title="Vector length in Rust"
   elements={timings.elements}
   nsPerCall={timings.rust.nsPerCall.magnitude}
-  caption="Windows x64, release. Each group is a separate run with its own AVX baseline. The plain Rust loop was timed in the second run. Five processes per run, nine rounds per process."
+  caption="Windows x64, release. Each colour is a separate run with its own AVX baseline. The plain Rust loop was timed in the second run. Five processes per run, nine rounds per process."
 />
 
 At 1,024 elements the optimized kernel still took 118.8 ns against 106.5 ns for handwritten AVX. At eight elements it took 11.9 ns against 3.6 ns. Matching the large batch tells you little about the cost of a small one.

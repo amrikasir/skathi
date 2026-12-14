@@ -107,11 +107,17 @@ describe("built documentation (run bun run build first)", () => {
       ...Object.values(timings.rust.nsPerCall),
     ];
     const expected = reports.map((report) => {
-      const series = Object.values(report).flatMap((methods) => Object.values(methods));
+      const series = Object.values(report);
+      const all = series.flatMap((methods) => Object.values(methods));
+      const methods = [...new Set(series.flatMap((bars) => Object.keys(bars)))];
       return timings.elements.flatMap((_, i) => {
-        const micros = series.every((values) => values[i]! >= 1000);
-        return series.map((values) =>
-          micros ? `${(values[i]! / 1000).toFixed(3)} µs` : `${values[i]!.toFixed(1)} ns`,
+        const micros = all.every((values) => values[i]! >= 1000);
+        return methods.flatMap((method) =>
+          series.flatMap((bars) => {
+            const ns = bars[method]?.[i];
+            if (ns === undefined) return [];
+            return [micros ? `${(ns / 1000).toFixed(3)} µs` : `${ns.toFixed(1)} ns`];
+          }),
         );
       });
     });
@@ -121,8 +127,8 @@ describe("built documentation (run bun run build first)", () => {
       expect(start, download[2]).toBeGreaterThanOrEqual(0);
       const figure = html.slice(start, download.index);
       const markdown = decodeURIComponent(download[1]!);
-      const bars = [...figure.matchAll(/class="chart-value">([\d.]+ (?:ns|µs))</g)].map((m) => m[1]);
-      const rows = [...markdown.matchAll(/\| ([\d.]+ (?:ns|µs)) \|/g)].map((m) => m[1]);
+      const bars = [...figure.matchAll(/class="batch-value"[^>]*>([\d.]+ (?:ns|µs))</g)].map((m) => m[1]);
+      const rows = [...markdown.matchAll(/\| ([\d.]+ (?:ns|µs))(?= \|)/g)].map((m) => m[1]);
       expect(rows, download[2]).toEqual(bars);
       const index = expected.findIndex(
         (values) => values.length === bars.length && values.every((v, i) => v === bars[i]),
