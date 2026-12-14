@@ -1322,6 +1322,58 @@
     font-size: 14px;
   }
 
+  .aot-simd {
+    margin-top: 40px;
+  }
+  .isolates {
+    width: min(1120px, 100% - 48px);
+    margin: 0 auto;
+    padding: 72px 0;
+    border-top: 1px solid var(--border);
+  }
+  :is(.aot, .isolates) h3 {
+    margin: 0 0 8px;
+    color: var(--text);
+    font-size: 16px;
+    line-height: 1.4;
+  }
+  :is(.aot-simd, .isolates) :is(figcaption, dd) code {
+    font-size: 0.86em;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: var(--surface-hover);
+    color: var(--code-text);
+  }
+  :is(.aot-simd, .isolates) pre {
+    font-size: 12px;
+  }
+  .simd-calls .call-row {
+    grid-template-columns: 112px minmax(0, 1fr) 150px;
+  }
+  .levels .pipeline-icon {
+    color: var(--candy-pink);
+  }
+  .grant-list {
+    display: grid;
+    gap: 12px;
+    margin: 22px 0 0;
+  }
+  .grant-list div {
+    display: grid;
+    grid-template-columns: 92px minmax(0, 1fr);
+    align-items: baseline;
+    gap: 14px;
+  }
+  .grant-list dt code {
+    color: var(--code-text);
+    font-size: 12.5px;
+  }
+  .grant-list dd {
+    margin: 0;
+    font-size: 13px;
+    line-height: 1.55;
+  }
+
   .embed,
   .surface {
     width: min(1120px, 100% - 48px);
@@ -2270,6 +2322,7 @@
     .steps,
     .code-demo,
     .embed,
+    .isolates,
     .surface,
     .editor,
     .native-layer {
@@ -2288,7 +2341,8 @@
       grid-template-columns: minmax(0, 1fr);
       gap: 10px;
     }
-    .call-row {
+    .call-row,
+    .simd-calls .call-row {
       grid-template-columns: minmax(0, 1fr) auto;
       gap: 6px 12px;
     }
