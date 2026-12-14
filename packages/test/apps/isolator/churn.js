@@ -30,7 +30,9 @@ async function churn(kind, count) {
         }
       } else {
         const i = await isolator.create({
-          level: "vm",
+          level: kind === "realm" ? "realm" : "vm",
+          // A realm's first turn includes opening the partition while other churn tests write to disk.
+          ...(kind === "realm" ? { limits: { taskTime: 5000 } } : {}),
           modules: ["skathi:image"],
           ...(globalThis.storageChurn
             ? { partition: "churn", storage: { local: true, session: true, indexedDB: true } }
