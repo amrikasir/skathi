@@ -1,10 +1,23 @@
 <template>
-  <main class="flex flex-col gap-4 bg-white p-4 text-slate-900 sm:p-6 dark:bg-slate-900 dark:text-white">
-    <h1 class="text-3xl font-bold">Trail conditions</h1>
+  <main class="group flex flex-col gap-4 bg-white p-4 text-slate-900 sm:p-6 dark:bg-slate-900 dark:text-white">
+    <h1 class="text-3xl font-bold group-hover:opacity-80 group-focus:opacity-90">Trail conditions</h1>
     <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
-      <div class="bg-brand p-4 text-white">Ridge trail · Open</div>
-      <div class="bg-slate-200 p-4 text-slate-900">Creek trail · Closed</div>
+      <div class="peer bg-brand p-4 text-white">Ridge trail · Open</div>
+      <div class="bg-slate-200 p-4 text-slate-900 peer-hover:opacity-70 peer-focus:opacity-60">
+        Creek trail · Closed
+      </div>
     </div>
-    <input class="text-3xl" value="Ridge trail" />
+    <div class="flex w-fit divide-x divide-y border-x-2 rounded-s-lg place-content-center">
+      <span class="size-10 place-self-center rounded-full bg-brand scale-90">A</span>
+      <span class="box-content rounded-ss-lg scale-x-75 indent-2 text-balance">Ridge trail conditions</span>
+    </div>
+    <div class="divide-x-reverse divide-y-reverse divide-x divide-y">
+      <span class="rounded-e-full">North</span><span class="text-clip -underline-offset-2">South</span>
+    </div>
+    <input required class="text-3xl caret-red-500 required:opacity-90 not-focus:p-2" value="Ridge trail" />
+    <details class="open:opacity-80">
+      <summary>Route notes</summary>
+      Follow the ridge markers.
+    </details>
   </main>
 </template>

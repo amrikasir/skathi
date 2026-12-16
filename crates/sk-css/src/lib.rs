@@ -7,8 +7,6 @@
 //!   fold into the base bucket.
 //! - Selectors the matcher cannot run (`:has()`, unflattened nesting, `:nth-child(.. of S)`) panic
 //!   inside parcel_selectors, so they are probed and rejected at compile time with a diagnostic.
-//!   Selectors it can run but could only answer "no" for (`:visited`, ...) are reported by
-//!   [`audit_selector`], never compiled into a rule that silently never matches.
 
 mod animator;
 mod calc_size;
@@ -62,7 +60,7 @@ pub use animator::{
 };
 pub use corner_shape::to_css as corner_shape_css;
 pub use dynamic_range::{DynamicRangeLimit, CONSTRAINED_HEADROOM};
-pub use element::{Interaction, MatchDom};
+pub use element::{Interaction, MatchDom, PEER_PARENT};
 pub use font_axes::{
     font_style_css, font_variations, font_variations_css, font_width_css, font_width_percent,
 };
@@ -98,7 +96,7 @@ pub use mapper::{
     WhiteSpaceMode, WindowControl, WindowDrag, INITIAL_REM_BASIS, INITIAL_VIEWPORT_BASIS,
 };
 pub use mapper::{
-    backdrop_filter_css, box_shadow_css, parse_color, parse_color_in, rotate_css,
+    backdrop_filter_css, box_shadow_css, parse_color, parse_color_in, rotate_css, scale_css,
     set_composed_font_families, text_shadow_css, transform_css, translate_css,
 };
 pub use mapper::{svg_length_text, svg_user_length};
@@ -321,6 +319,8 @@ pub struct ComputedStates {
     pub placeholder: Option<Rc<StyleRefinement>>,
     /// Only `background-color` reaches the widget: gpui's selection is a quad behind the glyphs.
     pub selection: Option<Rc<StyleRefinement>>,
+    pub marker: Option<Rc<StyleRefinement>>,
+    pub details_content: Option<Rc<StyleRefinement>>,
     pub file_selector_button: Option<Rc<StyleRefinement>>,
     pub editor_parts: Option<Rc<Vec<EditorPartStyle>>>,
     pub range_track: Option<Rc<ControlPseudo>>,
@@ -394,6 +394,8 @@ pub enum PseudoElement {
     Placeholder,
     Selection,
     FileSelectorButton,
+    Marker,
+    DetailsContent,
     RangeTrack,
     RangeThumb,
     ColorSwatch,
@@ -687,6 +689,8 @@ struct RuleEntry {
     index: u32,
     layer: u16,
     selector: Selector<'static>,
+    live: bool,
+    single_peer: bool,
     control_origin: Option<Box<Selector<'static>>>,
     normal: Option<Rc<StyleRefinement>>,
     important: Option<Rc<StyleRefinement>>,
@@ -1136,6 +1140,8 @@ struct RuleIndex {
     by_parent_id: std::collections::HashMap<Box<str>, Vec<u32>>,
     by_parent_class: std::collections::HashMap<Box<str>, Vec<u32>>,
     by_parent_tag: std::collections::HashMap<Box<str>, Vec<u32>>,
+    by_ancestor_class: KeyMap,
+    ancestor_hits: std::cell::RefCell<Vec<u32>>,
     any: Vec<u32>,
     enabled: bool,
 }
@@ -1157,6 +1163,7 @@ enum Bucket {
     Subject(Key),
     Root,
     Parent(Key),
+    AncestorClass(Box<str>),
     Any,
 }
 
@@ -1205,6 +1212,12 @@ fn bucket_of(sel: &Selector<'_>) -> Bucket {
             Some(Combinator::NextSibling | Combinator::LaterSibling) => {
                 let _ = compound_key!(iter);
                 next = iter.next_sequence();
+            }
+            Some(Combinator::Descendant) => {
+                return match compound_key!(iter) {
+                    (Some(Key::Class(k)), _) => Bucket::AncestorClass(k),
+                    _ => Bucket::Any,
+                };
             }
             Some(Combinator::Child) => {
                 return match compound_key!(iter) {
@@ -1300,6 +1313,7 @@ impl RuleIndex {
             Bucket::Parent(Key::Id(k)) => self.by_parent_id.entry(k).or_default().push(rule),
             Bucket::Parent(Key::Class(k)) => self.by_parent_class.entry(k).or_default().push(rule),
             Bucket::Parent(Key::Tag(k)) => self.by_parent_tag.entry(k).or_default().push(rule),
+            Bucket::AncestorClass(k) => self.by_ancestor_class.entry(k).or_default().push(rule),
             Bucket::Any => self.any.push(rule),
         }
     }
@@ -1312,6 +1326,7 @@ impl RuleIndex {
             &mut self.by_parent_id,
             &mut self.by_parent_class,
             &mut self.by_parent_tag,
+            &mut self.by_ancestor_class,
         ] {
             map.values_mut().for_each(Vec::shrink_to_fit);
             map.shrink_to_fit();
@@ -1690,7 +1705,11 @@ impl Engine {
     }
 
     pub fn classes_keyed_on_the_parent(&self) -> impl Iterator<Item = &str> {
-        self.index.by_parent_class.keys().map(|k| &**k)
+        self.index
+            .by_parent_class
+            .keys()
+            .chain(self.index.by_ancestor_class.keys())
+            .map(|k| &**k)
     }
 
     pub fn uses_group_states(&self) -> bool {
@@ -1882,6 +1901,23 @@ impl Engine {
                 f(i, BUCKET_ROOT);
             }
         }
+        if !ix.by_ancestor_class.is_empty() {
+            let mut seen = ix.ancestor_hits.take();
+            for parent in std::iter::successors(node.parent(), MatchDom::parent) {
+                parent.each_class(&mut |class| {
+                    if let Some(rules) = ix.by_ancestor_class.get(class) {
+                        if !seen.contains(&rules[0]) {
+                            seen.push(rules[0]);
+                            for &i in rules {
+                                f(i, BUCKET_PARENT);
+                            }
+                        }
+                    }
+                });
+            }
+            seen.clear();
+            ix.ancestor_hits.replace(seen);
+        }
         if !(ix.by_parent_tag.is_empty()
             && ix.by_parent_class.is_empty()
             && ix.by_parent_id.is_empty())
@@ -1929,7 +1965,18 @@ impl Engine {
                     self.layers.current = outer;
                     continue;
                 }
-                CssRule::Style(style) if parent.is_none() => style,
+                CssRule::Style(style) => {
+                    if let Some(parent) = parent {
+                        let mut bound = style.clone();
+                        for sel in &mut bound.selectors.0 {
+                            *sel = state_groups::bind_parent(sel.clone(), &parent.selectors.0);
+                        }
+                        nested = bound;
+                        &nested
+                    } else {
+                        style
+                    }
+                }
                 CssRule::NestedDeclarations(rule) if parent.is_some() => {
                     let parent = parent.expect("nested declarations have a parent selector");
                     nested = lightningcss::rules::style::StyleRule {
@@ -2129,12 +2176,14 @@ impl Engine {
                 } else {
                     sel.clone().into_owned()
                 };
+                let owned = state_groups::forgive(owned, None);
                 // UA rules lose to every author rule; a split group keeps the specificity it had whole.
                 let specificity = if self.collecting_ua {
                     0
                 } else {
                     owned.specificity()
                 };
+                let owned = state_groups::forgive(owned, Some(&mut self.diagnostics));
                 let variants: Vec<Selector<'static>> = match state_groups::expand(&sel_text(&owned))
                 {
                     Some(texts) => texts
@@ -2145,12 +2194,15 @@ impl Engine {
                     None => vec![owned],
                 };
                 for owned in variants {
+                    let owned = state_groups::unwrap(owned);
                     let sel = &owned;
+                    let live = state_groups::live(sel);
+                    let single_peer = live && state_groups::single_peer(sel);
                     let Some((states, ancestor)) = classify_states(sel, &mut self.diagnostics)
                     else {
                         continue;
                     };
-                    let pseudo = sel.pseudo_element().and_then(pseudo_box);
+                    let pseudo = rule_pseudo(sel).and_then(pseudo_box);
                     let control_origin = if pseudo.is_some_and(|p| {
                         p.control_index().is_some() || matches!(p, PseudoElement::EditorPart(..))
                     }) {
@@ -2236,7 +2288,7 @@ impl Engine {
                     self.group_states |= ancestor.is_some();
                     self.generated_states |= generated && (states != 0 || ancestor.is_some());
                     self.state_custom |= pseudo.is_none()
-                        && (states != 0 || ancestor.is_some())
+                        && (live || states != 0 || ancestor.is_some())
                         && (converted.normal_custom.is_some()
                             || converted.important_custom.is_some());
                     self.index.file(sel, self.rules.len() as u32);
@@ -2245,6 +2297,8 @@ impl Engine {
                         layer,
                         index: self.rules.len() as u32,
                         selector: owned,
+                        live,
+                        single_peer,
                         control_origin,
                         normal: converted.normal.clone(),
                         important: converted.important.clone(),
@@ -2333,7 +2387,12 @@ impl Engine {
             for nested in &style.rules.0 {
                 if matches!(
                     nested,
-                    CssRule::StartingStyle(_) | CssRule::NestedDeclarations(_)
+                    CssRule::StartingStyle(_)
+                        | CssRule::NestedDeclarations(_)
+                        | CssRule::Style(_)
+                        | CssRule::Media(_)
+                        | CssRule::Supports(_)
+                        | CssRule::Container(_)
                 ) {
                     self.collect_scope(
                         std::slice::from_ref(nested),
@@ -2582,12 +2641,18 @@ impl Engine {
         let el = element::El(node, false);
         let mut matched: Vec<&RuleEntry> = Vec::new();
         let mut generated_dependencies = Vec::new();
+        let deps = std::cell::RefCell::new(element::Watches::default());
         let mut custom_dependencies = Vec::new();
         let mut inactive_custom = Vec::new();
         let mut tested = 0u64;
         let mut by_bucket = [0u32; 6];
         self.candidates(&node, &mut |i, bucket| {
             let rule = &self.rules[i as usize];
+            match rule.pseudo {
+                Some(PseudoElement::Marker) if !node.has_tag("li") => return,
+                Some(PseudoElement::DetailsContent) if !node.has_tag("details") => return,
+                _ => {}
+            }
             if let Some(c) = rule.condition {
                 if !self.conditions[c as usize].eval(env) {
                     return;
@@ -2602,16 +2667,31 @@ impl Engine {
             };
             let mut ctx: MatchingContext<'_, '_, element::Impl> =
                 MatchingContext::new(mode, None, None, QuirksMode::NoQuirks);
-            if matches_selector(
-                rule.control_origin.as_deref().unwrap_or(&rule.selector),
-                0,
-                None,
-                &el,
-                &mut ctx,
-                &mut |_, _| {},
-            ) && rule
-                .container
-                .is_none_or(|q| self.container_queries[q as usize].eval(parent_vars))
+            let selector = rule.control_origin.as_deref().unwrap_or(&rule.selector);
+            let hit = if rule.live {
+                let obs = element::Observer {
+                    deps: &deps,
+                    peer_subject: rule.single_peer.then(|| node.key()),
+                };
+                let hit = matches_selector(
+                    selector,
+                    0,
+                    None,
+                    &element::El(node, obs),
+                    &mut ctx,
+                    &mut |_, _| {},
+                );
+                if rule.single_peer {
+                    deps.borrow_mut().finish(node, hit);
+                }
+                hit
+            } else {
+                matches_selector(selector, 0, None, &el, &mut ctx, &mut |_, _| {})
+            };
+            if hit
+                && rule
+                    .container
+                    .is_none_or(|q| self.container_queries[q as usize].eval(parent_vars))
             {
                 let stateful = rule.states != 0 || rule.ancestor.is_some();
                 let generated = matches!(
@@ -2663,6 +2743,12 @@ impl Engine {
                 matched.push(rule);
             }
         });
+        let live_deps = deps.into_inner().into_vec();
+        if custom_dependencies.is_empty() {
+            custom_dependencies = live_deps;
+        } else {
+            custom_dependencies.extend(live_deps);
+        }
         let has_starting = !starting && matched.iter().any(|rule| rule.starting);
         if !starting {
             matched.retain(|rule| !rule.starting);
@@ -2890,6 +2976,7 @@ impl Engine {
         let mut after = (StyleRefinement::default(), Extras::default());
         let mut placeholder = (StyleRefinement::default(), Extras::default());
         let mut selection = (StyleRefinement::default(), Extras::default());
+        let mut parts: [Option<Box<(StyleRefinement, Extras)>>; 2] = Default::default();
         let mut file_button = (StyleRefinement::default(), Extras::default());
         let mut controls: [Option<ControlFold>; 4] = Default::default();
         let mut editor_parts: Vec<(EditorPartKind, &'static str, (StyleRefinement, Extras))> =
@@ -3083,7 +3170,15 @@ impl Engine {
                         );
                         continue;
                     }
+                    let mut seen_part = false;
                     let (slot, seen) = match which {
+                        PseudoElement::Marker | PseudoElement::DetailsContent => {
+                            let index = usize::from(which == PseudoElement::DetailsContent);
+                            (
+                                &mut **parts[index].get_or_insert_with(Default::default),
+                                &mut seen_part,
+                            )
+                        }
                         PseudoElement::Before => (&mut before, &mut any_before),
                         PseudoElement::After => (&mut after, &mut any_after),
                         PseudoElement::Placeholder => (&mut placeholder, &mut any_placeholder),
@@ -3645,6 +3740,8 @@ impl Engine {
                 }),
             placeholder: any_placeholder.then(|| Rc::new(placeholder.0)),
             selection: any_selection.then(|| Rc::new(selection.0)),
+            marker: parts[0].take().map(|p| Rc::new(p.0)),
+            details_content: parts[1].take().map(|p| Rc::new(p.0)),
             file_selector_button: any_file_button.then(|| Rc::new(file_button.0)),
             editor_parts: (!editor_parts.is_empty()).then(|| {
                 Rc::new(
@@ -4060,6 +4157,9 @@ pub(crate) fn classify_states(
     sel: &Selector<'_>,
     diagnostics: &mut Vec<String>,
 ) -> Option<(u8, Option<AncestorState>)> {
+    if state_groups::live(sel) {
+        return Some((0, None));
+    }
     let mut states = 0u8;
     let mut ancestor: Option<AncestorState> = None;
     let mut iter = sel.iter();
@@ -4082,11 +4182,6 @@ pub(crate) fn classify_states(
                 | parcel_selectors::parser::Combinator::SlotAssignment
                 | parcel_selectors::parser::Combinator::Part
         );
-        let sibling = matches!(
-            combinator,
-            parcel_selectors::parser::Combinator::NextSibling
-                | parcel_selectors::parser::Combinator::LaterSibling
-        );
         let mut here = 0u8;
         for component in &mut iter {
             compound_len += 1;
@@ -4098,15 +4193,6 @@ pub(crate) fn classify_states(
         if same_element {
             states |= here;
             continue;
-        }
-        if sibling {
-            diagnostics.push(format!(
-                "a sibling-state selector (`+` / `~` with `:hover` on the LEFT) has nothing to \
-                 hang on — gpui's group mechanism keys off an ANCESTOR's hitbox. The rule was \
-                 dropped: {}",
-                sel_text(sel)
-            ));
-            return None;
         }
         if ancestor.is_some() {
             mapper::once(
@@ -4127,6 +4213,16 @@ pub(crate) fn classify_states(
     Some((states, ancestor))
 }
 
+// Selector::from(components) does not set parcel's pseudo-element flag.
+fn rule_pseudo<'a, 'i>(
+    sel: &'a Selector<'i>,
+) -> Option<&'a lightningcss::selector::PseudoElement<'i>> {
+    sel.iter().find_map(|part| match part {
+        Component::PseudoElement(pseudo) => Some(pseudo),
+        _ => None,
+    })
+}
+
 /// `::before` / `::after` give the generated box; any other pseudo-element styles part of a box and
 /// is `None`. Returns `false` when the rule must be dropped, so no rule compiles into an entry that
 /// never matches without saying so.
@@ -4139,6 +4235,8 @@ fn pseudo_box(
         PE::After => Some(PseudoElement::After),
         PE::Placeholder(_) => Some(PseudoElement::Placeholder),
         PE::Selection(_) => Some(PseudoElement::Selection),
+        PE::Marker => Some(PseudoElement::Marker),
+        PE::DetailsContent => Some(PseudoElement::DetailsContent),
         PE::FileSelectorButton(_) => Some(PseudoElement::FileSelectorButton),
         PE::CustomFunction { name, arguments } => {
             let kind = match name.as_ref() {
@@ -4179,7 +4277,7 @@ fn control_origin_selector(sel: &Selector<'_>) -> Option<Selector<'static>> {
     use lightningcss::selector::PseudoElement as PE;
     use lightningcss::traits::IntoOwned as _;
     let mut text = sel_text(sel);
-    match sel.pseudo_element()? {
+    match rule_pseudo(sel)? {
         PE::Custom { name } => {
             let marker = format!("::{name}");
             let start = text.rfind(&marker)?;
@@ -4226,7 +4324,13 @@ fn is_webkit_scrollbar(
 }
 
 pub(crate) fn audit_selector(sel: &Selector<'_>, diagnostics: &mut Vec<String>) -> bool {
-    audit_components(sel, sel.iter_raw_match_order(), false, false, diagnostics)
+    audit_components(
+        sel,
+        sel.iter_raw_match_order(),
+        false,
+        state_groups::live(sel),
+        diagnostics,
+    )
 }
 
 fn audit_live_selector(sel: &Selector<'_>, diagnostics: &mut Vec<String>) -> bool {
@@ -4321,7 +4425,18 @@ where
 
 fn matches_from_props(pc: &PseudoClass<'_>) -> bool {
     match pc {
-        PseudoClass::Disabled
+        PseudoClass::Required
+        | PseudoClass::Optional
+        | PseudoClass::ReadOnly(_)
+        | PseudoClass::ReadWrite(_)
+        | PseudoClass::Default
+        | PseudoClass::Open
+        | PseudoClass::PopoverOpen
+        | PseudoClass::Autofill(_)
+        | PseudoClass::Visited
+        | PseudoClass::Target
+        | PseudoClass::Dir { .. }
+        | PseudoClass::Disabled
         | PseudoClass::Enabled
         | PseudoClass::Checked
         | PseudoClass::Indeterminate
@@ -4540,7 +4655,6 @@ fn state_name(states: u8) -> &'static str {
 
 impl Engine {
     pub fn matched_rules<D: MatchDom>(&self, node: D, env: &Env) -> Vec<MatchedRule> {
-        let el = element::El(node, false);
         let mut matched: Vec<&RuleEntry> = Vec::new();
         self.candidates(&node, &mut |i, _| {
             let rule = &self.rules[i as usize];
@@ -4560,7 +4674,7 @@ impl Engine {
                 rule.control_origin.as_deref().unwrap_or(&rule.selector),
                 0,
                 None,
-                &el,
+                &element::El(node, rule.live),
                 &mut ctx,
                 &mut |_, _| {},
             ) && rule
@@ -4593,6 +4707,8 @@ impl Engine {
                     PseudoElement::After => "::after",
                     PseudoElement::Placeholder => "::placeholder",
                     PseudoElement::Selection => "::selection",
+                    PseudoElement::Marker => "::marker",
+                    PseudoElement::DetailsContent => "::details-content",
                     PseudoElement::FileSelectorButton => "::file-selector-button",
                     PseudoElement::RangeTrack => "::-webkit-slider-runnable-track",
                     PseudoElement::RangeThumb => "::-webkit-slider-thumb",
@@ -4644,12 +4760,15 @@ pub fn query_all_in<D: MatchDom>(
     let sheet = StyleSheet::parse(&src, ParserOptions::default())
         .map_err(|e| format!("selector parse error: {e}"))?;
     let mut diagnostics: Vec<String> = Vec::new();
-    let mut selectors: Vec<&Selector<'_>> = Vec::new();
+    let mut selectors: Vec<Selector<'_>> = Vec::new();
     for rule in &sheet.rules.0 {
         let CssRule::Style(style) = rule else {
             return Err(format!("`{sel}` is not a selector"));
         };
         for s in &style.selectors.0 {
+            let owned = state_groups::forgive(s.clone(), None);
+            let owned = state_groups::forgive(owned, Some(&mut diagnostics));
+            let s = &owned;
             if !probe_runnable(s) {
                 return Err(format!(
                     "selector rejected (matcher cannot run it — :has()/nesting?): {}",
@@ -4660,7 +4779,7 @@ pub fn query_all_in<D: MatchDom>(
                 if !audit_live_selector(s, &mut diagnostics) {
                     return Err(join_diagnostics(&diagnostics));
                 }
-                selectors.push(s);
+                selectors.push(owned);
                 continue;
             }
             let (states, ancestor) = match classify_states(s, &mut diagnostics) {
@@ -4678,7 +4797,7 @@ pub fn query_all_in<D: MatchDom>(
                     sel_text(s)
                 ));
             }
-            selectors.push(s);
+            selectors.push(owned);
         }
     }
     if selectors.is_empty() {
@@ -6231,17 +6350,14 @@ mod tests {
         }
     }
 
-    /// A ladder state inside `:not()` silently INVERTS: the matcher answers "would match" for
-    /// `:hover`, so `:not(:hover)` could only ever be false.
     #[test]
-    fn a_ladder_state_inside_a_functional_pseudo_is_rejected() {
-        let engine = audited(".box:not(:hover)");
+    fn negated_hover_uses_the_live_state() {
         assert_eq!(
-            engine
+            audited(".box:not(:hover)")
                 .compute(box_node(), None, &Env::default())
                 .base
                 .opacity,
-            None
+            Some(0.5)
         );
     }
 
@@ -7578,6 +7694,40 @@ mod tests {
     }
 
     #[test]
+    fn scoped_generated_boxes_follow_ancestor_hover_after_unwrapping() {
+        let engine = Engine::compile(
+            r#".card.scoped:hover .poster:where(.scoped)::after {content:""; display:block; height:13px}"#,
+        );
+        let mut d = doc();
+        d.nodes[1].1 = "card scoped";
+        d.nodes[2].1 = "poster scoped";
+        let r = refs(&d)[1];
+        let compute = |hovered| {
+            engine.compute(
+                CascadeRef(LiveRef {
+                    r,
+                    hovered,
+                    focused: 0,
+                    keyboard: false,
+                }),
+                None,
+                &Env::default(),
+            )
+        };
+        let idle = compute(&[]);
+        assert!(idle.after.is_none());
+        assert!(idle
+            .generated_dependencies
+            .as_ref()
+            .is_some_and(|deps| deps.contains(&(1, Interaction::Hover))));
+        assert_eq!(
+            compute(&[1]).after.unwrap().style.size.height,
+            Some(gpui::px(13.).into())
+        );
+        assert!(compute(&[]).after.is_none());
+    }
+
+    #[test]
     fn generated_boxes_match_live_origin_and_ancestor_states_in_cascade_order() {
         let engine = Engine::compile(
             r#".nav:hover .tab::after { content: "hover"; width: 7px }
@@ -7835,7 +7985,7 @@ mod tests {
         assert!(query_all(".nav:has(.tab)", &c).is_err());
         assert!(query_all("a::first-line", &c).is_err());
         assert!(query_all("a::before", &c).is_ok());
-        assert!(query_all("a:visited", &c).is_err());
+        assert!(query_all("a:visited", &c).unwrap().matched.is_empty());
         assert!(query_all(".a { color: red } .b", &c).is_err());
     }
 
@@ -8388,6 +8538,7 @@ mod tests {
                 Interaction::Focus => self.focused == i,
                 Interaction::FocusVisible => self.focused == i && self.keyboard,
                 Interaction::FocusWithin => within(),
+                Interaction::Checked | Interaction::Disabled => false,
             })
         }
         fn key(&self) -> u64 {
@@ -8428,6 +8579,44 @@ mod tests {
         }
         fn is_root(&self) -> bool {
             self.r.is_root()
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn variant_resolve_timing() {
+        let mut sheet = String::from(
+            r".group:hover .group-hover\:x { opacity:.8 }
+               :is(:where(.group):hover .group-hover\:x) { color: red }
+               .peer:checked ~ .peer-checked\:x { background: blue }
+               .not-hover\:x:not(:hover) { padding: 2px }
+               :where(.stack *) { margin-top: 4px }",
+        );
+        for i in 0..64 {
+            sheet.push_str(&format!(":where(.stack-{i} *) {{ padding: {i}px }}"));
+        }
+        let engine = Engine::compile(&sheet);
+        let mut d = doc();
+        d.nodes[1].1 = "group stack";
+        d.nodes[2] = (
+            "input",
+            "peer",
+            1,
+            vec![("type", "checkbox"), (":checked", "")],
+        );
+        d.nodes[3].1 = "group-hover:x peer-checked:x not-hover:x";
+        let target = LiveRef {
+            r: DocRef { doc: &d, i: 3 },
+            hovered: &[1],
+            focused: 0,
+            keyboard: false,
+        };
+        for _ in 0..7 {
+            let start = std::time::Instant::now();
+            for _ in 0..20000 {
+                std::hint::black_box(engine.compute(target, None, &Env::default()));
+            }
+            eprintln!("variant resolve {:?}", start.elapsed());
         }
     }
 
