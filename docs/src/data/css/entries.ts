@@ -64,12 +64,14 @@ export const categoryNotes: Readonly<Partial<Record<Category, string>>> = {
     "These properties animate (transitions, `@keyframes`, `element.animate()`): `opacity`, `color`, `background-color`, `border-color`, `text-decoration-color`, `text-shadow`, `box-shadow`, `fill`, `stroke`, `width`, `height`, `min-*`, `max-*`, `padding-*`, `margin-*`, the `border-*-radius` corners, `corner-shape` and its corners, `border-*-width`, `row-gap`, `column-gap`, `font-size`, `object-position`, `aspect-ratio`, `transform` and `--shading`. `@property` custom properties with the `<percentage>` syntax animate in `@keyframes` only. `overflow` animates discretely in `@keyframes` and `element.animate()`. Any other property snaps to its end value.",
   "SVG properties in CSS":
     "App stylesheets use Skathi's cascade. An inline `<svg>` also has its own renderer, which reads presentation attributes, element styles and a `<style>` inside the SVG.",
-  "Media features": "A query that uses an unsupported feature drops its whole `@media` block, with an advisory.",
+  "Media features":
+    "An unknown feature produces an advisory. It stays unknown under `not`. A true alternative joined with `or` can still match.",
   "Vendor prefixes":
     "Write unprefixed properties. Skathi reads a set of `-webkit-` spellings as the unprefixed property, which then has that property's status. Every other vendor-prefixed property is dropped without an advisory, as Chromium drops what it does not know.",
 };
 
 export interface ValueSupport {
+  defaultOnly?: boolean;
   value: string;
   status: Status;
   note?: string;
@@ -211,7 +213,7 @@ function section(category: Category, drafts: readonly Draft[], fromCatalog = fal
     const native = (d.kind === "property" || d.kind === "shorthand") && nativeProperties.get(d.name);
     const nativeStatus = native && declarationStatus(native);
     const available =
-      (nativeStatus === OK || nativeStatus === PART) && (d.status === PLAN || d.status === NO || d.status === "on-hold")
+      (nativeStatus === OK || nativeStatus === PART) && (d.status === PLAN || d.status === "on-hold")
         ? nativeStatus
         : d.status;
     const limited = (native && native.status === PART) || d.values?.some((value) => value.status !== OK);
@@ -461,13 +463,17 @@ const stylesheets = section("Stylesheets", [
   feat(
     "feature-tailwind-4",
     "Tailwind CSS 4",
-    PLAN,
+    PART,
     "The CSS-first version of the Tailwind utility framework, configured from the stylesheet.",
     {
-      limitations: [
-        "The built-in Tailwind compiler requires version 3. Cascade layers emitted by version 4 are dropped by the renderer.",
+      notes: [
+        'Run `bun add -d tailwindcss @tailwindcss/postcss` and add `@import "tailwindcss";` to the app stylesheet. An app using the Tailwind Vite or CLI integration already has the compiler.',
+        "Use `@theme` for design tokens. `sk dev` scans source edits and reloads the generated utilities. A Vite build uses the app's own plugin.",
       ],
-      workaround: "Use Tailwind CSS 3.4.",
+      limitations: [
+        "Only blur and drop shadow work on the element itself. Backdrop filters support blur and saturation.",
+        "Float and clear, multi-column layout, tables, resize handles, blend modes, the `rtl:` variant and 3D transforms do not work on native elements.",
+      ],
       aliases: ["tailwind", "tailwindcss", "tailwind v4"],
       related: ["feature-tailwind-3", "at-layer", "at-property"],
     },
@@ -1856,18 +1862,18 @@ const effects = section("Effects", [
     aliases: ["frosted glass"],
     related: ["filter"],
   }),
-  nativeProp("mix-blend-mode", "Sets how an element's content blends with what is behind it.", {
+  prop("mix-blend-mode", NO, "Sets how an element's content blends with what is behind it.", {
     values: [
-      v("normal", OK),
+      { ...v("normal", OK, "The default paint order is unchanged."), defaultOnly: true },
       v(
         "plus-lighter",
-        PART,
-        "Adds the colors of the snapshots painted by `::view-transition-old()` and `::view-transition-new()`.",
+        "unsupported",
+        "Only the snapshots painted by `::view-transition-old()` and `::view-transition-new()` can add their colors.",
       ),
       v(
         "multiply",
-        PART,
-        "A stylesheet inside an SVG can blend overlapping shapes. App stylesheets reject this value.",
+        "unsupported",
+        "Styles inside an SVG can blend overlapping shapes. App stylesheets reject this value.",
       ),
       v("other modes in app stylesheets", NO, "Print an advisory and change nothing."),
     ],
@@ -3010,9 +3016,12 @@ const atRules = section("At-rules", [
     limitations: ["Remote URLs are not imported."],
   }),
   at("@property", PART, "Registers a custom property with a syntax, inheritance and initial value.", {
-    notes: ["`<percentage>` registrations are supported, and those custom properties then animate in `@keyframes`."],
+    notes: [
+      "Typed properties store computed values. For example, an inherited `2em` length keeps the pixel size it had on the parent. The universal syntax `*` keeps token text.",
+      "A missing value uses the registered initial value unless the property inherits a value from its parent. With `*` and no initial value, `var()` can supply a fallback.",
+      "Percentage registrations animate in `@keyframes`. Other syntaxes change discretely.",
+    ],
     limitations: [
-      "Other syntaxes are ignored and the property stays unregistered.",
       "Transitions and `element.animate()` do not interpolate a registered property; it snaps to its end value.",
     ],
     related: ["custom-properties", "feature-tailwind-4"],

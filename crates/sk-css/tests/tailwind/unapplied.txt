@@ -98,7 +98,6 @@ place-content 10 6f51c26a35622a5a
 place-self 7 04219a8ac55bb588
 resize 4 5f1a3f8e5cd83696
 scale 3 6a5941ee9b366172
-scrollbar-color 1 a5b8e0d328d1e930
 scrollbar-gutter 3 2d1d6482da5fea52
 table-layout 2 3aca29b8703f8312
 text-align 1 0c4727fe6808a42e

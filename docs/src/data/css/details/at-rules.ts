@@ -325,9 +325,10 @@ body {
     ],
     edgeCases: [
       "With `inherits: false`, an element that does not set the property itself gets the `initial-value`, whatever its parent sets.",
-      "A `<percentage>` registration whose `initial-value` is missing or not a percentage is not registered, and no advisory is printed.",
+      "Typed registrations require a valid `initial-value`. A value that becomes invalid after variable substitution falls back to the inherited or initial value.",
       "A declaration of the property marked `!important` on the element wins over the animation, as in browsers.",
-      "`CSS.registerProperty()` does nothing and prints an advisory; register the property with `@property` in a stylesheet.",
+      "The initial value must compute independently of the element. Use an absolute length such as `12px` or a viewport length such as `2vw`. Font and container units depend on other styles.",
+      "`CSS.registerProperty()` throws `SyntaxError` for invalid syntax or initial values and `InvalidModificationError` for a duplicate registration.",
     ],
   },
 
