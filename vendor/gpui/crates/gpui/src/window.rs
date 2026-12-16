@@ -2071,6 +2071,20 @@ impl WindowGlyphCache {
     }
 }
 
+/// Group opacity nests no deeper than this; every renderer draws an isolated layer nested
+/// eight deep inline, without its composite, and a mask takes one more.
+const VN_GROUP_OPACITY_MAX_DEPTH: usize = 6;
+
+/// What [`Window::vn_push_group_opacity`] opened.
+pub(crate) enum VnGroupOpacity {
+    Multiplied(f32),
+    Grouped {
+        clip: Option<Arc<crate::VnClipNode>>,
+        group: f32,
+        painting: bool,
+    },
+}
+
 /// Holds the state for a specific window.
 pub struct Window {
     pub(crate) handle: AnyWindowHandle,
@@ -2115,6 +2129,9 @@ pub struct Window {
     /// off their content ([`Window::vn_with_effect_content`] paints it at 1 and
     /// composites the group at that opacity), multiplied. 1 outside any.
     vn_group_opacity: f32,
+    /// vue-native fork: the shape every opacity group opens with, the
+    /// viewport's rectangle, kept while the viewport stays the same.
+    vn_group_geometry: Option<Arc<crate::VnClipGeometry>>,
     /// vue-native fork: the colour [`Window::paint_image`] tints with
     /// ([`Window::with_image_tint`]); transparent outside a tint scope.
     element_image_tint: Hsla,
@@ -3569,6 +3586,7 @@ impl Window {
             vn_light_base: None,
             vn_light_scoped: false,
             vn_group_opacity: 1.0,
+            vn_group_geometry: None,
             element_image_tint: Hsla::transparent_black(),
             element_image_headroom: (1.0, false),
             vn_frames_submitted: 0,
@@ -5613,7 +5631,10 @@ impl Window {
 
     #[inline]
     fn snapped_content_mask(&self) -> ContentMask<ScaledPixels> {
-        let mask = self.content_mask();
+        self.vn_snap_mask(self.content_mask())
+    }
+
+    fn vn_snap_mask(&self, mask: ContentMask<Pixels>) -> ContentMask<ScaledPixels> {
         ContentMask {
             bounds: self.cover_bounds(mask.bounds),
             // vue-native fork: the radii scale as they are. The curve then
@@ -6121,6 +6142,19 @@ impl Window {
         self.mouse_hit_test = self
             .next_frame
             .hit_test(self.mouse_position, self.scale_factor);
+
+        // vue-native fork: the fades a deferred draw reopens, which the scene
+        // orders by what they can grow to.
+        let deferred_fades = self
+            .next_frame
+            .deferred_draws
+            .iter()
+            .flat_map(|draw| {
+                std::iter::successors(draw.vn_clip.as_deref(), |node| node.parent.as_deref())
+            })
+            .filter_map(|node| node.opacity.map(|opacity| opacity.group_id))
+            .collect::<SmallVec<[u64; 8]>>();
+        self.next_frame.scene.vn_note_deferred_fades(deferred_fades);
 
         // Now actually paint the elements.
         #[cfg(feature = "profiler")]
@@ -6875,6 +6909,7 @@ impl Window {
             capture: None,
             mask: None,
             parent: self.vn_clip_stack.clone(),
+            opacity: None,
         });
         let previous = self.vn_clip_stack.replace(node.clone());
         let result = self.vn_with_clip_layer(&node, f);
@@ -6890,6 +6925,14 @@ impl Window {
         f: impl FnOnce(&mut Self) -> R,
     ) -> R {
         let Some(matrix) = matrix else { return f(self) };
+        self.vn_with_color_matrix_layer(matrix, f)
+    }
+
+    fn vn_with_color_matrix_layer<R>(
+        &mut self,
+        matrix: crate::VnColorMatrix,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
         let bounds = self.snapped_content_mask().bounds;
         let left = bounds.origin.x.0;
         let top = bounds.origin.y.0;
@@ -6911,6 +6954,7 @@ impl Window {
             capture: None,
             mask: None,
             parent: self.vn_clip_stack.clone(),
+            opacity: None,
         });
         let previous = self.vn_clip_stack.replace(node.clone());
         let result = self.vn_with_clip_layer(&node, f);
@@ -6984,6 +7028,7 @@ impl Window {
             content_mask: paint.content_mask,
             text_paint: Some(paint),
             capture: None,
+            opacity: None,
         });
         let result = f(self);
         self.next_frame.scene.vn_pop_isolation();
@@ -7019,6 +7064,7 @@ impl Window {
                 transform: self.element_transform,
             }),
             parent: self.vn_clip_stack.clone(),
+            opacity: None,
         });
         let previous = self.vn_clip_stack.replace(node.clone());
         let result = if self.invalidator.is_painting() {
@@ -7029,6 +7075,7 @@ impl Window {
                 text_paint: None,
                 content_mask,
                 capture: None,
+                opacity: None,
             });
             let result = f(self, cx);
             self.vn_paint_mask(&node, cx);
@@ -7112,6 +7159,7 @@ impl Window {
             text_paint: None,
             content_mask,
             capture: node.capture,
+            opacity: node.opacity,
         });
         let result = f(self);
         self.next_frame.scene.vn_pop_isolation();
@@ -7159,9 +7207,16 @@ impl Window {
                         text_paint: None,
                         content_mask,
                         capture: node.capture,
+                        opacity: node.opacity,
                     });
             }
+            let group = window.vn_group_opacity;
+            window.vn_group_opacity = chain
+                .iter()
+                .filter_map(|node| node.opacity)
+                .fold(group, |group, opacity| group * opacity.value);
             let result = f(window, cx);
+            window.vn_group_opacity = group;
             for node in chain.iter().rev() {
                 window.vn_paint_mask(node, cx);
                 window.next_frame.scene.vn_pop_isolation();
@@ -7200,6 +7255,7 @@ impl Window {
             capture: Some(info),
             mask: None,
             parent: None,
+            opacity: None,
         });
         let previous_clip = self.vn_clip_stack.replace(node.clone());
         self.content_mask_stack.push(ContentMask::rect(viewport));
@@ -7217,6 +7273,7 @@ impl Window {
                         text_paint: None,
                         content_mask: ContentMask::rect(device),
                         capture: Some(info),
+                        opacity: None,
                     });
                 let result = f(window);
                 window.next_frame.scene.vn_pop_isolation();
@@ -7226,6 +7283,127 @@ impl Window {
         self.content_mask_stack.pop();
         self.vn_clip_stack = previous_clip;
         result
+    }
+
+    /// vue-native fork: CSS `opacity` applied to a group. What is painted
+    /// until [`Self::vn_pop_group_opacity`] goes into an isolated layer that
+    /// composites once at `opacity`, so a child does not show what its element
+    /// painted under it. In prepaint the layer is only put on the clip stack,
+    /// for a deferred descendant to reopen. Past the renderers' nesting limit,
+    /// or where the renderer does not composite layers, the opacity is
+    /// multiplied into each primitive instead.
+    pub(crate) fn vn_push_group_opacity(&mut self, opacity: f32, element: u64) -> VnGroupOpacity {
+        // A deferred descendant reopens the whole clip chain, so prepaint
+        // counts it against the limit as paint counts the open layers.
+        let chain = std::iter::successors(self.vn_clip_stack.as_ref(), |node| node.parent.as_ref());
+        let depth = chain
+            .count()
+            .max(self.next_frame.scene.vn_isolation_depth());
+        if depth >= VN_GROUP_OPACITY_MAX_DEPTH || !self.platform_window.vn_composites_layers() {
+            let previous = self.element_opacity;
+            self.element_opacity *= opacity;
+            return VnGroupOpacity::Multiplied(previous);
+        }
+        // The group clips nothing: its primitives carry their own masks, and a
+        // deferred descendant that escapes the element's overflow joins it.
+        let content_mask = self.vn_snap_mask(ContentMask::rect(Bounds {
+            origin: Point::default(),
+            size: self.viewport_size,
+        }));
+        // Two elements that share a key but not an opacity never share a group.
+        let group_id = match element {
+            0 => 0,
+            element => {
+                (element ^ u64::from(opacity.to_bits()).wrapping_mul(0x9e37_79b9_7f4a_7c15)).max(1)
+            }
+        };
+        let group = Some(crate::VnOpacity {
+            group_id,
+            value: opacity,
+        });
+        // A group without a key is told apart from its siblings by its
+        // geometry (`VnIsolation::identity`), so it takes geometry of its own.
+        let geometry = match &self.vn_group_geometry {
+            Some(geometry) if group_id != 0 && geometry.bounds == content_mask.bounds => {
+                geometry.clone()
+            }
+            _ if group_id == 0 => Arc::new(crate::VnClipGeometry::rect(content_mask.bounds)),
+            _ => {
+                let geometry = Arc::new(crate::VnClipGeometry::rect(content_mask.bounds));
+                self.vn_group_geometry = Some(geometry.clone());
+                geometry
+            }
+        };
+        let node = Arc::new(crate::VnClipNode {
+            geometry,
+            color_matrix: None,
+            capture: None,
+            mask: None,
+            opacity: group,
+            parent: self.vn_clip_stack.clone(),
+        });
+        let painting = self.invalidator.is_painting();
+        if painting {
+            self.next_frame.scene.vn_push_isolation(crate::VnIsolation {
+                geometry: node.geometry.clone(),
+                color_matrix: None,
+                text_paint: None,
+                content_mask,
+                capture: None,
+                opacity: group,
+            });
+        }
+        let group = self.vn_group_opacity;
+        self.vn_group_opacity = group * opacity;
+        VnGroupOpacity::Grouped {
+            clip: self.vn_clip_stack.replace(node),
+            group,
+            painting,
+        }
+    }
+
+    /// vue-native fork: closes [`Self::vn_push_group_opacity`].
+    pub(crate) fn vn_pop_group_opacity(&mut self, opened: VnGroupOpacity) {
+        match opened {
+            VnGroupOpacity::Multiplied(previous) => self.element_opacity = previous,
+            VnGroupOpacity::Grouped {
+                clip,
+                group,
+                painting,
+            } => {
+                if painting {
+                    self.next_frame.scene.vn_pop_isolation();
+                }
+                self.vn_group_opacity = group;
+                self.vn_clip_stack = clip;
+            }
+        }
+    }
+
+    /// vue-native fork: [`Self::vn_with_color_matrix`] with the element's
+    /// group opacity ([`crate::Style::vn_opacity_group`]) opened inside it, the
+    /// order `Style::paint` opens them in.
+    pub(crate) fn vn_with_color_matrix_grouped<R>(
+        &mut self,
+        matrix: Option<crate::VnColorMatrix>,
+        group: Option<(f32, u64)>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        // Every element's prepaint passes through here, so without a matrix
+        // it calls `f` itself rather than through another closure: each level
+        // of the element tree's recursion costs stack.
+        let Some(matrix) = matrix else {
+            let opened =
+                group.map(|(opacity, element)| self.vn_push_group_opacity(opacity, element));
+            let result = f(self);
+            if let Some(opened) = opened {
+                self.vn_pop_group_opacity(opened);
+            }
+            return result;
+        };
+        self.vn_with_color_matrix_layer(matrix, |window| {
+            window.vn_with_color_matrix_grouped(None, group, f)
+        })
     }
 
     /// vue-native fork: `f` paints into an isolated group composited
@@ -7246,6 +7424,7 @@ impl Window {
             text_paint: None,
             content_mask,
             capture: None,
+            opacity: None,
         });
         let result = f(self);
         self.next_frame.scene.vn_pop_isolation();
@@ -8835,7 +9014,7 @@ impl Window {
         else {
             return;
         };
-        self.next_frame.scene.insert_primitive(EffectQuad {
+        self.next_frame.scene.vn_insert_punch(EffectQuad {
             order: 0,
             effect_id: crate::effect_id::PUNCH,
             bounds: draw_bounds,
@@ -16816,9 +16995,11 @@ mod tests {
                 let (alpha, renders, requested_frames) = cx
                     .update_window(window.into(), |_, window, cx| {
                         window.draw(cx).clear(cx);
-                        let quads = &window.rendered_frame.scene.quads;
-                        assert_eq!(quads.len(), 1);
-                        let alpha = quads.first().expect("child quad").background.solid.a;
+                        let scene = &window.rendered_frame.scene;
+                        assert_eq!(scene.quads.len(), 1);
+                        let group: f32 =
+                            scene.vn_layers.iter().map(|layer| layer.opacity).product();
+                        let alpha = scene.quads[0].background.solid.a * group;
                         (
                             alpha,
                             child.read(cx).renders,
