@@ -57,6 +57,8 @@ export class Rules {
     private readonly typescript: TypeScript,
     private readonly checker: ts.TypeChecker,
     private readonly builtins: Builtins,
+    private readonly desktopCrypto = true,
+    private readonly curveCrypto = false,
   ) {}
 
   run(unit: Unit, file: ts.SourceFile, out: Finding[]): void {
@@ -441,6 +443,24 @@ export class Rules {
         if (!(name in Object.prototype)) report("SK6015", `SubtleCrypto has no ${name} method`, ...span(method.name));
         return;
       }
+      if (this.curveCrypto)
+        for (const arg of args) {
+          if (!t.isObjectLiteralExpression(arg)) continue;
+          for (const p of arg.properties) {
+            const member = p.name ? this.builtins.memberName(p.name) : null;
+            if (
+              t.isPropertyAssignment(p) &&
+              (member === "namedCurve" || member === "crv") &&
+              t.isStringLiteralLike(p.initializer) &&
+              p.initializer.text === "P-256"
+            )
+              report(
+                "SK6016",
+                "P-256 is not recommended: its security is under review. Use P-384, Ed25519 or ML-DSA for signatures and X25519 or ML-KEM for key agreement",
+                ...span(p.initializer),
+              );
+          }
+        }
       const check = (op: string, arg?: ts.Expression) => {
         if (!arg) return;
         let literal = arg;
@@ -455,7 +475,12 @@ export class Rules {
           literal = member.initializer;
         }
         const supported = cryptoAlgorithms.get(op);
-        if (t.isStringLiteralLike(literal) && supported && !supported.includes(literal.text.toUpperCase()))
+        if (
+          this.desktopCrypto &&
+          t.isStringLiteralLike(literal) &&
+          supported &&
+          !supported.includes(literal.text.toUpperCase())
+        )
           report(
             "SK6015",
             `${JSON.stringify(literal.text)} is unavailable for ${name}. Supported algorithms include ${supported.join(", ")}`,
