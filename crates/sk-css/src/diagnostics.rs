@@ -183,8 +183,7 @@ fn visit(
                 match name.as_str() {
                     // These are consumed by the bundler or carry descriptors instead of CSS properties.
                     "import" | "charset" | "font-face" => {}
-                    "layer" if body.is_none() => {}
-                    "layer" if tailwind => visit(nodes, tailwind, false, Targets::default(), out),
+                    "layer" => visit(nodes, tailwind, false, Targets::default(), out),
                     "tailwind" | "apply" | "variants" | "screen" if tailwind => {}
                     "supports" => {
                         if crate::supports_condition_text(params) {
@@ -210,7 +209,6 @@ fn visit(
                         if let Some(reason) = engine.diagnostics.first() {
                             let help = match name.as_str() {
                                 "property" => "Skathi registers custom properties with percentage syntax and a percentage initial value. Use an ordinary custom property for other syntaxes.",
-                                "layer" => "Move the rules out of the layer, preserving their cascade order.",
                                 "scope" => "Scope these rules with a class selector.",
                                 "container" | "media" | "haptic-pattern" => reason.as_str(),
                                 _ => "Move the styling into a supported rule.",
@@ -219,7 +217,11 @@ fn visit(
                                 out,
                                 at,
                                 "SK4004",
-                                format!("this `@{name}` rule is ignored"),
+                                if name == "media" {
+                                    format!("Check this media query: {params}")
+                                } else {
+                                    format!("this `@{name}` rule is ignored")
+                                },
                                 help,
                             );
                         } else if matches!(name.as_str(), "media" | "container" | "scope" | "layer")
@@ -235,7 +237,8 @@ fn visit(
 
 fn collect(source: &str) -> Engine {
     let mut engine = Engine::empty();
-    match StyleSheet::parse(source, ParserOptions::default()) {
+    let source = crate::media::repair_lists(source, &mut engine.diagnostics);
+    match StyleSheet::parse(&source, ParserOptions::default()) {
         Ok(sheet) => engine.collect(&sheet.rules.0, None, &mut 0),
         Err(e) => engine.diagnostics.push(e.to_string()),
     }
@@ -371,6 +374,16 @@ fn declaration(
             "SK4002",
             format!("the renderer does not apply `{name}: inherit`"),
             mapper::INHERIT_DROPPED,
+        );
+        return;
+    }
+    if lower == "revert-layer" {
+        emit(
+            out,
+            at,
+            "SK4002",
+            format!("Check the cascade for `{name}: revert-layer`"),
+            "Use explicit longhands when resetting a shorthand across layers.",
         );
         return;
     }

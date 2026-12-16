@@ -128,7 +128,7 @@ power = ["sk-desktop/power"]
 # Linux: AT-SPI for screen readers.
 accessibility = ["gpui_platform/accessibility"]
 # Linux: gpui's XDG desktop portals (open URI, appearance settings).
-xdg-portal = ["gpui_platform/xdg-portal"]
+xdg-portal = ["gpui_platform/xdg-portal", "dep:ashpd", "ashpd/settings"]
 # Linux: the Secret Service, for gpui and the storage key.
 keyring = ["gpui_platform/keyring", "sk-storage?/keyring"]
 
@@ -265,7 +265,7 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
 gpui_platform = { package = "skathi-gpui-platform", path = "../../vendor/gpui/crates/gpui_platform", version = "0.13.0", default-features = false, features = ["font-kit"] }
 block2 = "0.6.2"
 objc2 = "0.6.4"
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSApplication", "NSWindow"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSApplication", "NSWindow", "NSWorkspace", "NSAccessibility"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSEnumerator", "NSGeometry", "NSNotification", "NSOperation", "NSString", "block2", "objc2-core-foundation"] }
 objc2-user-notifications = { version = "0.3.2", default-features = false, features = [
     "std", "block2", "UNError", "UNNotification", "UNNotificationAction", "UNNotificationAttachment", "UNNotificationCategory",
