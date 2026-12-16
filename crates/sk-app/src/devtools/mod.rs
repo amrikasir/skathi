@@ -1673,6 +1673,31 @@ fn cmd_tree(selector: Option<&str>, depth: Option<f64>, node: Option<f64>) -> St
     ok(dump(root, max))
 }
 
+fn painted_text_lines(id: u32) -> Json {
+    let Some((x, y, w, h)) = sk_tree::devtools::overlay_bounds(id) else {
+        return Json::arr(Vec::new());
+    };
+    let lines = with_target(|window, _| {
+        let scale = window.scale_factor();
+        window
+            .vn_painted_text_lines()
+            .iter()
+            .filter_map(|line| {
+                let b = line.bounds.intersect(&line.content_mask.bounds);
+                let left = (b.left().0 / scale).max(x);
+                let top = (b.top().0 / scale).max(y);
+                let right = (b.right().0 / scale).min(x + w);
+                let bottom = (b.bottom().0 / scale).min(y + h);
+                if right <= left || bottom <= top || line.color.a <= 0. || line.thickness.0 <= 0. {
+                    return None;
+                }
+                Some(bounds_json(Some((left, top, right - left, bottom - top))))
+            })
+            .collect()
+    });
+    Json::arr(lines.unwrap_or_default())
+}
+
 fn cmd_styles(selector: Option<&str>, index: Option<f64>, node: Option<f64>) -> String {
     match resolve_target(selector, index, node) {
         Err(e) => err(e),
@@ -1684,6 +1709,7 @@ fn cmd_styles(selector: Option<&str>, index: Option<f64>, node: Option<f64>) -> 
             Some(buckets) => ok(Json::obj(vec![
                 ("id", Json::n(f64::from(id))),
                 ("hovered", Json::Bool(sk_tree::devtools::is_hovered(id))),
+                ("paintedTextLines", painted_text_lines(id)),
                 (
                     "computed",
                     Json::Obj(

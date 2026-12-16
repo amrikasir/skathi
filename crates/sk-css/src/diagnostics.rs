@@ -364,12 +364,20 @@ fn declaration(
     use catalog::Status;
     use mapper::Verdict;
     let value = raw.trim();
+    if crate::prefix::inert_twin(name) {
+        return;
+    }
     let lower = value.to_ascii_lowercase();
+    let base = name
+        .strip_prefix("-webkit-")
+        .filter(|base| catalog::webkit_applied(base))
+        .unwrap_or(name);
+    let entry = catalog::entry(base);
     if lower == "inherit"
-        && !mapper::inherits(name)
+        && !mapper::inherits(base)
         && !name.contains("radius")
         && !name.starts_with("corner-")
-        && catalog::entry(name).is_some_and(|e| e.status != catalog::Status::Unsupported)
+        && entry.is_some_and(|e| e.status != catalog::Status::Unsupported)
     {
         emit(
             out,
@@ -407,13 +415,9 @@ fn declaration(
             format!("Write `font-smoothing: {value}`."),
         );
     }
-    let base = name
-        .strip_prefix("-webkit-")
-        .filter(|base| catalog::webkit_applied(base))
-        .unwrap_or(name);
-    let entry = catalog::entry(base);
     if entry.is_some_and(|e| e.status == Status::Unsupported) {
-        if matches!(lower.as_str(), "none" | "auto" | "normal")
+        if (matches!(lower.as_str(), "none" | "auto" | "normal")
+            && !(base == "text-justify" && lower == "none"))
             || matches!(
                 (base, lower.as_str()),
                 ("direction", "ltr")
@@ -609,6 +613,30 @@ mod tests {
             tailwind: false,
         });
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn explicit_justification_modes_get_an_advisory() {
+        for mode in ["inter-word", "inter-character", "none"] {
+            let notes = inspect(&Block {
+                nodes: vec![decl("text-justify", mode, 0)],
+                tag: None,
+                tailwind: false,
+            });
+            assert!(notes.iter().any(|n| n.code == "SK4001"), "{mode}");
+        }
+    }
+
+    #[test]
+    fn prefixed_masks_keep_the_cascade_advisory() {
+        for keyword in ["inherit", "revert-layer"] {
+            let notes = inspect(&Block {
+                nodes: vec![decl("-webkit-mask-image", keyword, 0)],
+                tag: None,
+                tailwind: false,
+            });
+            assert!(notes.iter().any(|n| n.code == "SK4002"), "{keyword}");
+        }
     }
 
     #[test]

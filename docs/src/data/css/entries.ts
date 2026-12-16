@@ -301,7 +301,8 @@ const MASKS = [
   "mask-composite",
 ];
 const GRADIENT_NOTE = "Color hints and two-position color stops are supported.";
-const GRADIENT_LIMIT = "An `in <colorspace>` interpolation is not supported.";
+const GRADIENT_SPACE =
+  "Choose `in srgb`, `srgb-linear`, `lab`, `oklab`, `lch`, `oklch`, `hsl` or `hwb`. Polar spaces take `shorter hue`, `longer hue`, `increasing hue` or `decreasing hue`.";
 const GRADIENTS = [
   "function-linear-gradient",
   "function-radial-gradient",
@@ -1205,11 +1206,17 @@ const typography = section("Typography and text", [
     related: ["keyword-currentcolor"],
   }),
   nativeProp("text-align", "Sets the horizontal alignment of the lines of text in a block.", {
-    values: [v("left", OK), v("right", OK), v("center", OK), v("start", OK), v("end", OK), v("justify", NO)],
+    values: [v("left", OK), v("right", OK), v("center", OK), v("start", OK), v("end", OK), v("justify", OK)],
+    notes: [
+      "Justification expands word separators, including nonbreaking spaces, and gaps around Han characters and kana. Tabs keep their stops. A final line, a line ending in a forced break or a line with no gaps keeps its natural spacing.",
+    ],
     related: ["text-align-last", "text-justify"],
   }),
   prop("text-align-last", NO, "Sets the alignment of the last line of a block.", { related: ["text-align"] }),
-  prop("text-justify", NO, "Sets how justified text distributes its spacing.", { related: ["text-align"] }),
+  prop("text-justify", NO, "Sets how justified text distributes its spacing.", {
+    notes: ["The renderer always chooses gaps automatically. Explicit justification modes are unsupported."],
+    related: ["text-align"],
+  }),
   nativeProp(
     "text-indent",
     "Offsets the first line of a block by a length or a percentage. Negative values move it outside the starting edge.",
@@ -1219,44 +1226,29 @@ const typography = section("Typography and text", [
     "text-decoration",
     "Draws lines on text, setting their kind, style, color and thickness in one declaration.",
     {
-      limitations: [
-        "Underline and line-through are drawn; overline is not.",
-        "A style such as `wavy` or a thickness written in the shorthand is ignored without an advisory; set `text-decoration-style` and `text-decoration-thickness` as longhands.",
-      ],
       notes: ["Use `text-decoration-line: none` to undo a decoration."],
       related: ["text-decoration-line", "text-decoration-style", "text-decoration-color", "text-decoration-thickness"],
     },
   ),
-  prop("text-decoration-line", PART, "Sets which lines are drawn on text: underline, overline or line-through.", {
+  prop("text-decoration-line", OK, "Sets which lines are drawn on text: underline, overline or line-through.", {
     values: [
       v("underline", OK),
       v("line-through", OK),
       v("none", OK, "Undoes an earlier decoration."),
-      v("overline", NO),
+      v("overline", OK),
     ],
-    limitations: ["Underline and line-through are drawn; overline is not."],
     related: ["text-decoration"],
   }),
-  prop(
-    "text-decoration-style",
-    PART,
-    "Sets the style of text decoration lines: solid, double, dotted, dashed or wavy.",
-    {
-      values: [
-        v("solid", OK),
-        v("wavy", OK),
-        v("dotted", PART, "Drawn solid."),
-        v("dashed", PART, "Drawn solid."),
-        v("double", PART, "Drawn solid."),
-      ],
-      related: ["text-decoration"],
-    },
-  ),
+  prop("text-decoration-style", OK, "Sets the style of text decoration lines: solid, double, dotted, dashed or wavy.", {
+    values: [v("solid", OK), v("wavy", OK), v("dotted", OK), v("dashed", OK), v("double", OK)],
+    related: ["text-decoration"],
+  }),
   nativeProp("text-decoration-color", "Sets the color of text decoration lines.", {
     animates: "interpolated",
     related: ["text-decoration"],
   }),
   nativeProp("text-decoration-thickness", "Sets the thickness of text decoration lines.", {
+    notes: ["`auto` and `from-font` use the selected font's underline thickness. Percentages are relative to 1em."],
     related: ["text-decoration", "text-underline-offset"],
   }),
   nativeProp("text-underline-offset", "Offsets an underline from the text. Negative lengths raise it.", {
@@ -1471,8 +1463,8 @@ const color = section("Color", [
     related: ["function-rgb", "function-hwb"],
   }),
   kw("keyword-transparent", "transparent", OK, "A fully transparent color."),
-  kw("keyword-currentcolor", "currentColor", PART, "Uses the element's `color` value as a color in another property.", {
-    limitations: ["Not supported inside `box-shadow`."],
+  kw("keyword-currentcolor", "currentColor", OK, "Uses the element's `color` value as a color in another property.", {
+    notes: ["Box and text shadows follow changes to the text color."],
     related: ["color", "box-shadow"],
   }),
   ...(
@@ -1624,8 +1616,7 @@ const backgrounds = section("Backgrounds and borders", [
     ] as const
   ).map(([name, summary]) =>
     fn(name, OK, summary, {
-      notes: [GRADIENT_NOTE],
-      limitations: [GRADIENT_LIMIT],
+      notes: [GRADIENT_NOTE, GRADIENT_SPACE],
       related: GRADIENTS.filter((s) => s !== `function-${name.slice(0, -2)}`),
       aliases: ["gradient"],
     }),
@@ -1713,16 +1704,14 @@ const backgrounds = section("Backgrounds and borders", [
     aliases: ["border-top-color", "border-right-color", "border-bottom-color", "border-left-color"],
   }),
   sh("border-style", PART, "Sets the line style of an element's border.", {
-    limitations: [
-      "All four sides share one line style: in `border-style: dashed solid` every side draws dashed, and across the side longhands the last one declared wins.",
-    ],
+    notes: ["Each side has its own style. A double border thinner than three CSS pixels draws solid."],
     values: [
       v("solid", OK),
       v("dashed", OK),
       v("none", OK),
       v("hidden", OK),
-      v("dotted", PART, "Drawn solid."),
-      v("double", PART, "Drawn solid."),
+      v("dotted", OK),
+      v("double", OK),
       v("groove", PART, "Drawn solid."),
       v("ridge", PART, "Drawn solid."),
       v("inset", PART, "Drawn solid."),
@@ -1811,7 +1800,7 @@ const backgrounds = section("Backgrounds and borders", [
         "outline-style": "Sets the line style of an element's outline.",
         "outline-offset": "Sets the space between an element's outline and its border.",
       }[name] ?? "",
-      { limitations: ["`dotted` draws dashed."], related: OUTLINES.filter((s) => s !== name) },
+      { related: OUTLINES.filter((s) => s !== name) },
     ),
   ),
   prop(
@@ -1824,13 +1813,10 @@ const backgrounds = section("Backgrounds and borders", [
 const effects = section("Effects", [
   nativeProp("box-shadow", "Adds shadows around or inside an element's box.", {
     notes: [
-      "Several shadows, `inset`, spread and `none` are supported.",
+      "Several shadows, `inset`, spread and `none` are supported. The color defaults to `currentColor`.",
       "Shadow lists interpolate shadow by shadow, the shorter list padded with transparent shadows; a pair where only one is `inset` snaps.",
     ],
-    limitations: [
-      "`currentColor` is not supported inside `box-shadow`.",
-      "A list of more than six shadows snaps instead of animating.",
-    ],
+    limitations: ["A list of more than six shadows snaps instead of animating."],
     animates: "interpolated",
     related: ["text-shadow", "keyword-currentcolor"],
   }),
@@ -1935,43 +1921,47 @@ const effects = section("Effects", [
     }),
   ),
   nativeProp("mask-mode", "Sets whether a mask image uses its alpha channel or its luminance.", {
-    values: [v("alpha", OK), v("luminance", OK), v("match-source", PART, "Treated as `alpha`.")],
-    limitations: ["One mode applies to all the layers."],
+    values: [v("alpha", OK), v("luminance", OK), v("match-source", OK, "Uses alpha for CSS image sources.")],
+    notes: ["A short list of modes repeats across the mask images."],
     related: ["mask", "mask-type"],
   }),
   nativeProp("mask-clip", "Sets the area a mask applies to.", {
-    values: [v("border-box", OK), v("content-box", PART, "Only in the gradient-border ring.")],
+    values: [v("border-box", OK), v("padding-box", OK), v("content-box", OK), v("no-clip", OK)],
     related: ["mask", "mask-origin"],
   }),
   nativeProp("mask-origin", "Sets the box mask images are positioned from.", {
-    values: [v("border-box", OK)],
-    limitations: ["Only `border-box` is supported."],
+    values: [v("border-box", OK), v("padding-box", OK), v("content-box", OK)],
+    notes: ["On a CSS box, `fill-box`, `stroke-box` and `view-box` use the border box."],
     related: ["mask", "mask-clip"],
   }),
-  prop("mask-composite", PART, "Sets how mask layers combine with each other.", {
-    values: [
-      v("add", OK),
-      v("exclude", PART, "Only in the gradient-border ring: two layers, the top one clipped."),
-      v("subtract", NO, "Prints an advisory; the layers are added."),
-      v("intersect", NO, "Prints an advisory; the layers are added."),
+  nativeProp("mask-composite", "Combines each mask image with the layers below it.", {
+    values: [v("add", OK), v("subtract", OK), v("intersect", OK), v("exclude", OK)],
+    notes: [
+      "`subtract` keeps the part of the upper mask outside the lower masks. `exclude` keeps both non-overlapping parts.",
     ],
     related: ["mask"],
   }),
-  prop("mask-type", PART, "Sets whether an SVG `<mask>` element uses luminance or alpha.", {
+  prop("mask-type", OK, "Sets whether an SVG `<mask>` element uses luminance or alpha.", {
     notes: ["Set `mask-type: alpha` on the SVG mask to use opacity, including opaque black.", SVG_STYLE_ONLY],
     related: ["mask-mode"],
   }),
   sh("mask-border", NO, "Uses an image as a mask for an element's border area.", {
     aliases: ["mask-border-source", "mask-border-slice"],
   }),
-  prop("-webkit-mask", NO, "The `-webkit-` spellings of the mask properties.", {
+  prop("-webkit-mask", PART, "The `-webkit-` spellings of the mask properties.", {
     slug: "webkit-mask",
-    limitations: ["Dropped with an advisory."],
-    workaround: "Use the unprefixed property.",
+    notes: [
+      "The unprefixed declaration wins when both occur in one block at the same importance.",
+      "`-webkit-mask-composite` maps `source-over`, `source-out`, `source-in` and `xor` to `add`, `subtract`, `intersect` and `exclude`. Only a two-layer border ring accepts `destination-out`.",
+    ],
     aliases: [
       "-webkit-mask-*",
       "-webkit-mask-image",
       "-webkit-mask-size",
+      "-webkit-mask-source-type",
+      "-webkit-mask-mode",
+      "-webkit-mask-clip",
+      "-webkit-mask-origin",
       "-webkit-mask-position",
       "-webkit-mask-repeat",
       "-webkit-mask-composite",
@@ -3484,7 +3474,7 @@ const vendorPrefixes = section("Vendor prefixes", [
       ],
       limitations: [
         "Every other vendor-prefixed property (`-moz-`, `-ms-`, `-o-`, and the remaining `-webkit-` ones such as `-webkit-touch-callout` or `-webkit-tap-highlight-color`) is dropped without an advisory, as Chromium drops what it does not know.",
-        "`-webkit-mask-*` is the exception: it is dropped with an advisory to use the unprefixed `mask-*`.",
+        "`-webkit-mask-*` applies when the same block has no unprefixed twin at the same importance.",
         "The legacy flexbox does not lay out: `display: -webkit-box` lays out as `block`, `-webkit-box-orient`, `-webkit-box-align` and `-webkit-box-pack` are accepted and change nothing, and the other `-webkit-box-*` properties are not applied. Use `display: flex`.",
       ],
       workaround: "Write unprefixed properties.",

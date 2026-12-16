@@ -87,13 +87,14 @@ pub fn image_rendering(vars: &Vars) -> &'static str {
 pub use mapper::{
     accepts_declaration, font_aspect, noting_viewport_units, parse_inline, parse_inline_full,
     parse_inline_style, parse_inline_with_transitions, rem_basis, set_font_aspect_source,
-    set_font_metric_source, set_font_source, set_rem_basis, set_viewport_basis,
-    set_web_font_families, take_font_misses, uses_viewport_units, viewport_basis, BackgroundLayer,
-    BackgroundSize, BackgroundUrl, CurrentColorTargets, Decls, Extras, FontRelativeMetrics,
-    InlineMotion, InlinePriority, InlineStyle, ListMarker, MaskClips, MaskCompositing, MaskImages,
-    MaskPatch, MaskStack, ObjectFit, OverscrollBehavior, PaintLayer, RadiusInherit, ScrollbarWidth,
-    SvgPaint, TextFill, TextTransform, TileLength, TouchAction, UserSelect, VerticalAlign,
-    WhiteSpaceMode, WindowControl, WindowDrag, INITIAL_REM_BASIS, INITIAL_VIEWPORT_BASIS,
+    set_font_metric_source, set_font_source, set_rem_basis, set_underline_thickness_source,
+    set_viewport_basis, set_web_font_families, take_font_misses, uses_viewport_units,
+    viewport_basis, BackgroundLayer, BackgroundSize, BackgroundUrl, CurrentColorTargets, Decls,
+    Extras, FontRelativeMetrics, InlineMotion, InlinePriority, InlineStyle, ListMarker, MaskBox,
+    MaskClips, MaskCompositing, MaskImages, MaskLayer, MaskPatch, MaskStack, ObjectFit,
+    OverscrollBehavior, PaintLayer, RadiusInherit, ScrollbarWidth, SvgPaint, TextFill,
+    TextTransform, TileLength, TouchAction, UserSelect, VerticalAlign, WhiteSpaceMode,
+    WindowControl, WindowDrag, INITIAL_REM_BASIS, INITIAL_VIEWPORT_BASIS,
 };
 pub use mapper::{
     backdrop_filter_css, box_shadow_css, parse_color, parse_color_in, rotate_css, scale_css,
@@ -704,6 +705,7 @@ struct RuleEntry {
     important_animation_patch: Option<keyframes::AnimationPatch>,
     normal_extras: Extras,
     important_extras: Extras,
+    has_extras: [bool; 2],
     normal_custom: Option<Rc<Decls>>,
     important_custom: Option<Rc<Decls>>,
     normal_dynamic: Option<Rc<Decls>>,
@@ -776,7 +778,13 @@ impl RuleEntry {
             .any(|declarations| !declarations.deferred.is_empty())
     }
 
+    fn has_extras(c: &mapper::Converted) -> [bool; 2] {
+        let empty = Extras::default();
+        [c.normal_extras != empty, c.important_extras != empty]
+    }
+
     fn set_declarations(&mut self, c: &mapper::Converted) {
+        self.has_extras = Self::has_extras(c);
         self.normal = c.normal.clone();
         self.important = c.important.clone();
         self.normal_transitions = c.normal_transitions.clone();
@@ -2314,6 +2322,7 @@ impl Engine {
                         important_animations: converted.important_animations.clone(),
                         normal_animation_patch: converted.normal_animation_patch.clone(),
                         important_animation_patch: converted.important_animation_patch.clone(),
+                        has_extras: RuleEntry::has_extras(&converted),
                         normal_extras: converted.normal_extras.clone(),
                         important_extras: converted.important_extras.clone(),
                         normal_custom: converted.normal_custom.clone(),
@@ -2972,17 +2981,15 @@ impl Engine {
         let mut extras = Extras::default();
         // Kept out of `base`: a `::after { content: "" }` must not give the originating element an
         // empty content string.
-        let mut before = (StyleRefinement::default(), Extras::default());
-        let mut after = (StyleRefinement::default(), Extras::default());
-        let mut placeholder = (StyleRefinement::default(), Extras::default());
-        let mut selection = (StyleRefinement::default(), Extras::default());
+        let mut before: Option<(StyleRefinement, Extras)> = None;
+        let mut after: Option<(StyleRefinement, Extras)> = None;
+        let mut placeholder: Option<(StyleRefinement, Extras)> = None;
+        let mut selection: Option<(StyleRefinement, Extras)> = None;
         let mut parts: [Option<Box<(StyleRefinement, Extras)>>; 2] = Default::default();
-        let mut file_button = (StyleRefinement::default(), Extras::default());
+        let mut file_button: Option<(StyleRefinement, Extras)> = None;
         let mut controls: [Option<ControlFold>; 4] = Default::default();
         let mut editor_parts: Vec<(EditorPartKind, &'static str, (StyleRefinement, Extras))> =
             Vec::new();
-        let (mut any_before, mut any_after, mut any_placeholder) = (false, false, false);
-        let (mut any_selection, mut any_file_button) = (false, false);
         let mut rung_outline = [mapper::OutlinePatch::default(); STATE_RUNGS];
         let mut held_decoration: Option<mapper::DecorationPatch> = None;
         macro_rules! over_state_buckets {
@@ -3170,25 +3177,22 @@ impl Engine {
                         );
                         continue;
                     }
-                    let mut seen_part = false;
-                    let (slot, seen) = match which {
+                    let slot = match which {
                         PseudoElement::Marker | PseudoElement::DetailsContent => {
                             let index = usize::from(which == PseudoElement::DetailsContent);
-                            (
-                                &mut **parts[index].get_or_insert_with(Default::default),
-                                &mut seen_part,
-                            )
+                            &mut **parts[index].get_or_insert_with(Default::default)
                         }
-                        PseudoElement::Before => (&mut before, &mut any_before),
-                        PseudoElement::After => (&mut after, &mut any_after),
-                        PseudoElement::Placeholder => (&mut placeholder, &mut any_placeholder),
-                        PseudoElement::Selection => (&mut selection, &mut any_selection),
+                        PseudoElement::Before => before.get_or_insert_with(Default::default),
+                        PseudoElement::After => after.get_or_insert_with(Default::default),
+                        PseudoElement::Placeholder => {
+                            placeholder.get_or_insert_with(Default::default)
+                        }
+                        PseudoElement::Selection => selection.get_or_insert_with(Default::default),
                         PseudoElement::FileSelectorButton => {
-                            (&mut file_button, &mut any_file_button)
+                            file_button.get_or_insert_with(Default::default)
                         }
                         _ => unreachable!("control pseudo-elements handled above"),
                     };
-                    *seen = true;
                     slot.1.refine(if important_pass {
                         &r.important_extras
                     } else {
@@ -3217,11 +3221,13 @@ impl Engine {
                 }
                 let radius_inherit = extras.radius_inherit;
                 let svg_before = state_rule.then(|| svg_base(&extras));
-                extras.refine(if important_pass {
-                    &r.important_extras
-                } else {
-                    &r.normal_extras
-                });
+                if r.has_extras[usize::from(important_pass)] {
+                    extras.refine(if important_pass {
+                        &r.important_extras
+                    } else {
+                        &r.normal_extras
+                    });
+                }
                 if state_rule {
                     keep_base_radius_inherit(&mut extras, radius_inherit, diagnostics);
                 }
@@ -3593,7 +3599,7 @@ impl Engine {
                 mapper::apply_current_color(refinement, CurrentColorTargets::default(), color);
             }
         }
-        for (refinement, own) in [&mut before, &mut after] {
+        for (refinement, own) in [&mut before, &mut after].into_iter().flatten() {
             if own.current_color != CurrentColorTargets::default()
                 || mapper::border_needs_current_color(refinement)
             {
@@ -3629,7 +3635,10 @@ impl Engine {
             &mut placeholder,
             &mut selection,
             &mut file_button,
-        ] {
+        ]
+        .into_iter()
+        .flatten()
+        {
             own.decoration.apply(&mut refinement.text);
         }
         for (_, _, (refinement, own)) in &mut editor_parts {
@@ -3637,11 +3646,17 @@ impl Engine {
         }
         mapper::compute_overflow(&mut base, &mut extras);
         mapper::apply_size_containment(&mut base, &extras);
-        mapper::compute_overflow(&mut before.0, &mut before.1);
-        mapper::compute_overflow(&mut after.0, &mut after.1);
         mapper::drop_static_insets(&mut base, &extras);
-        mapper::drop_static_insets(&mut before.0, &before.1);
-        mapper::drop_static_insets(&mut after.0, &after.1);
+        let pseudo_box = |(mut style, mut extras): (StyleRefinement, Extras)| {
+            let content = extras.content.clone()?;
+            mapper::compute_overflow(&mut style, &mut extras);
+            mapper::drop_static_insets(&mut style, &extras);
+            Some(Rc::new(PseudoBox {
+                content,
+                style: Rc::new(style),
+                extras,
+            }))
+        };
 
         let state_may_change_geometry = [
             any_hover.then_some(&hover),
@@ -3718,31 +3733,13 @@ impl Engine {
                 }
             },
             extras,
-            before: any_before
-                .then(|| before.1.content.clone())
-                .flatten()
-                .map(|content| {
-                    Rc::new(PseudoBox {
-                        content,
-                        style: Rc::new(before.0),
-                        extras: before.1,
-                    })
-                }),
-            after: any_after
-                .then(|| after.1.content.clone())
-                .flatten()
-                .map(|content| {
-                    Rc::new(PseudoBox {
-                        content,
-                        style: Rc::new(after.0),
-                        extras: after.1,
-                    })
-                }),
-            placeholder: any_placeholder.then(|| Rc::new(placeholder.0)),
-            selection: any_selection.then(|| Rc::new(selection.0)),
+            before: before.and_then(pseudo_box),
+            after: after.and_then(pseudo_box),
+            placeholder: placeholder.map(|p| Rc::new(p.0)),
+            selection: selection.map(|p| Rc::new(p.0)),
             marker: parts[0].take().map(|p| Rc::new(p.0)),
             details_content: parts[1].take().map(|p| Rc::new(p.0)),
-            file_selector_button: any_file_button.then(|| Rc::new(file_button.0)),
+            file_selector_button: file_button.map(|p| Rc::new(p.0)),
             editor_parts: (!editor_parts.is_empty()).then(|| {
                 Rc::new(
                     editor_parts
@@ -6474,6 +6471,35 @@ mod tests {
                 .width,
             gpui::px(0.0)
         );
+    }
+
+    #[test]
+    fn decoration_thickness_uses_the_computed_font_and_em() {
+        set_underline_thickness_source(|_, size| size * 0.075);
+        for (value, expected) in [
+            ("", 3.),
+            ("text-decoration-thickness:auto", 3.),
+            ("text-decoration-thickness:from-font", 3.),
+            ("text-decoration-thickness:10%", 4.),
+        ] {
+            let sheet = format!(
+                ".box {{ text-decoration-line: underline overline line-through }} \
+                 .box {{ {value} }} .box {{ font-size:40px }}"
+            );
+            let (base, d) = computed_with_env(&sheet, &Env::default());
+            assert!(d.is_empty(), "{d:?}");
+            assert_eq!(
+                base.text.underline.unwrap().thickness,
+                gpui::px(expected),
+                "{value}"
+            );
+            assert_eq!(
+                base.text.strikethrough.unwrap().thickness,
+                gpui::px(expected),
+                "{value}"
+            );
+        }
+        set_underline_thickness_source(|_, _| 0.);
     }
 
     #[test]
@@ -9221,7 +9247,7 @@ mod tests {
              .mix { color: #ff0000 } \
              .rel { color: rgb(from currentColor r g b / 50%); \
                     background-color: color-mix(in srgb, currentColor, transparent) } \
-             .var { --c: currentColor; box-shadow: 0 0 1px color-mix(in srgb, var(--c), #00ff00) } \
+             .var { --c: currentColor; box-shadow: 0 0 1px color-mix(in srgb, var(--c), #00ff00), 0 0 0 8px color-mix(in oklab, currentcolor 50%, transparent) } \
              .scroll { overflow: auto; scrollbar-color: color-mix(in srgb, currentColor, white) red }",
         );
         assert!(engine.diagnostics.is_empty(), "{:?}", engine.diagnostics);
@@ -9253,6 +9279,9 @@ mod tests {
             [c.r, c.g, c.b, c.a].map(|v| (v * 255.0).round() as u8)
         };
 
+        let shadow = compute(3);
+        let half = shadow.base.box_shadow.as_ref().unwrap()[1].resolved_color(|| green);
+        assert_eq!(rgba(Some(half)), [0, 255, 0, 128]);
         let mix = compute(1);
         assert_eq!(
             rgba(mix.base.border_color),
@@ -9473,6 +9502,34 @@ mod tests {
 
     const SPIN: &str = "@keyframes spin { from { opacity: 0 } to { opacity: 1 } } \
                         .box { animation: spin 1000ms linear }";
+
+    #[test]
+    fn background_gradients_cascade_in_declaration_order() {
+        let layers = |decl: &str| {
+            animated(&format!(
+                ".box{{--img:linear-gradient(black,white);{decl}}}"
+            ))
+            .extras
+            .resolve_background_layers()
+        };
+        let var = "background-image:var(--img)";
+        for literal in [
+            "background-image:linear-gradient(in oklch,red,blue)",
+            "background-image:linear-gradient(red,blue)",
+            "background:linear-gradient(red,blue)",
+        ] {
+            assert_ne!(layers(literal), layers(var));
+            assert_eq!(layers(&format!("{var};{literal}")), layers(literal));
+            assert_eq!(layers(&format!("{literal};{var}")), layers(var));
+        }
+    }
+
+    #[test]
+    fn background_reset_clears_the_fill_and_gradient() {
+        let cs=animated(".box{background:red;background-image:linear-gradient(in srgb,red,blue);background:initial}");
+        assert!(cs.base.background.is_none());
+        assert!(cs.extras.resolve_background_layers().is_empty());
+    }
 
     #[test]
     fn an_animation_runs_from_the_sheets_keyframes() {

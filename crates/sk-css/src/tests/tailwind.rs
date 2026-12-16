@@ -161,9 +161,11 @@ fn resolved_tailwind_declarations() {
                     continue;
                 }
                 let resolved = state.vars.resolve_value(&raw, &env);
-                if !resolved
-                    .is_some_and(|v| matches!(mapper::verdict(&name, &v), mapper::Verdict::Applied))
-                {
+                if !resolved.is_some_and(|v| match mapper::verdict(&name, &v) {
+                    mapper::Verdict::Applied => true,
+                    mapper::Verdict::Inert => crate::prefix::inert_twin(&name),
+                    _ => false,
+                }) {
                     failed.insert(format!("{name}: {}", raw.replace(['\n', '\r'], " ")));
                 }
             }
@@ -438,6 +440,41 @@ fn bare_pseudo_parts_do_not_share_ineligible_styles() {
 }
 
 #[test]
+fn trail_lines() {
+    use gpui::{BorderStyle as B, DecorationStyle as D};
+    for args in [&["--page"][..], &["--page", "--nested"]] {
+        let engine = Engine::compile(&generate(args));
+        let mut d = doc();
+        d.nodes[2].1 = "border-2 border-dotted overline decoration-dashed";
+        d.nodes[3].1 = "border-4 border-double underline decoration-double";
+        d.nodes[4].1 = "underline decoration-dotted text-justify";
+        let states = cascade(&engine, &d, &Env::default());
+        let a = &states[1].base;
+        let b = &states[2].base;
+        let c = &states[3].base;
+        assert_eq!(a.vn_border_styles.top, Some(Some(B::Dotted.into())));
+        assert_eq!(b.vn_border_styles.bottom, Some(Some(B::Double.into())));
+        assert_eq!(a.text.underline.unwrap().lines, gpui::DecorationLines::Over);
+        assert_eq!(a.text.underline.unwrap().style, D::Dashed);
+        assert_eq!(b.text.underline.unwrap().style, D::Double);
+        assert_eq!(c.text.underline.unwrap().style, D::Dotted);
+        assert_eq!(c.text.text_align, Some(gpui::TextAlign::Justify));
+        d.nodes[2].1 = "";
+        for (classes, style) in [
+            ("divide-x divide-dotted", B::Dotted),
+            ("divide-x divide-double", B::Double),
+        ] {
+            d.nodes[1].1 = classes;
+            let states = cascade(&engine, &d, &Env::default());
+            assert_eq!(
+                states[1].base.vn_border_styles.right,
+                Some(Some(style.into()))
+            );
+        }
+    }
+}
+
+#[test]
 fn trail_layout_and_text_utilities() {
     fixture();
     let engine = Engine::compile(&generate(&["--page"]));
@@ -679,5 +716,90 @@ fn caret_color_tracks_the_control_and_color_scheme() {
             text.vn_caret_color.flatten().or(text.color),
             animated(".box{color:green}").base.text.color
         );
+    }
+}
+
+#[test]
+fn trail_paint() {
+    for args in [&["--page"][..], &["--page", "--nested"]] {
+        let engine = Engine::compile(&generate(args));
+        let mut d = doc();
+        d.nodes[1].1 = "text-indigo-500";
+        d.nodes[2].1 = "ring-2 inset-ring-2";
+        d.nodes[3].1 = "bg-linear-to-r from-indigo-500 to-pink-500 mask-t-from-50% mask-x-from-75%";
+        d.nodes[4].1 = "mask-radial-from-50% mask-conic-from-75%";
+        let states = cascade(&engine, &d, &Env::default());
+        let ring = states[1].base.box_shadow.as_ref().expect("rings");
+        assert!(
+            ring.iter().any(|s| s.current_weight == 1. && s.inset),
+            "{ring:?}"
+        );
+        assert!(ring.iter().any(|s| s.current_weight == 1. && !s.inset));
+        let bg = states[2].extras.background_images.as_ref().expect("linear");
+        assert_eq!(bg[0].background.live_stops().len(), 2);
+        for state in &states[2..] {
+            let mask = state.extras.resolve_mask_stack().expect("mask");
+            assert!(mask.layers.len() >= 2, "{mask:?}");
+            assert!(
+                mask.groups
+                    .iter()
+                    .skip(1)
+                    .all(|l| l.composite == MaskCompositing::Intersect),
+                "{mask:?}"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore]
+fn paint_timing() {
+    use gpui::{px, Bounds, Corners, Edges};
+    let cases = [
+        ("solid", "background: red; border: 2px solid blue"),
+        ("gradient", "background:linear-gradient(to right,red,blue)"),
+        (
+            "oklch",
+            "background:linear-gradient(to right in oklch,red,blue)",
+        ),
+        (
+            "mask",
+            concat!(
+                "mask-image:linear-gradient(red, transparent),",
+                "radial-gradient(black,transparent);mask-composite:intersect"
+            ),
+        ),
+    ];
+    for (name, css) in cases {
+        let style = mapper::parse_inline_style(css, &mut Vec::new());
+        let r = style.refinement.as_deref().cloned().unwrap_or_default();
+        let extras = &style.extras;
+        let gradient = extras
+            .background_images
+            .as_deref()
+            .and_then(|v| v.first())
+            .map(|g| g.background);
+        if name == "oklch" && gradient.is_none() {
+            continue;
+        }
+        let bg = gradient.unwrap_or_else(|| gpui::rgb(0xff0000).into());
+        for _ in 0..5 {
+            let now = std::time::Instant::now();
+            for _ in 0..100_000 {
+                if name == "mask" {
+                    std::hint::black_box(std::hint::black_box(extras).resolve_mask_stack());
+                } else {
+                    std::hint::black_box(gpui::quad(
+                        Bounds::new(gpui::point(px(10.), px(10.)), gpui::size(px(50.), px(40.))),
+                        Corners::default(),
+                        std::hint::black_box(bg).opacity(0.9),
+                        Edges::all(px(2.)),
+                        r.border_color.unwrap_or_else(gpui::black),
+                        r.border_style.unwrap_or_default(),
+                    ));
+                }
+            }
+            eprintln!("{name} {:?}", now.elapsed());
+        }
     }
 }

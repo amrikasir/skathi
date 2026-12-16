@@ -682,6 +682,9 @@ pub struct Style {
 
     /// The border style of this element
     pub border_style: BorderStyle,
+    /// CSS longhands cascade independently.
+    #[refineable]
+    pub vn_border_styles: Edges<Option<crate::BorderSideStyle>>,
 
     /// The radius of the corners of this element
     #[refineable]
@@ -934,6 +937,9 @@ pub enum Visibility {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(JsonSchema))]
 pub struct BoxShadow {
+    /// Weight of the inherited or animated text color in this shadow.
+    #[serde(default)]
+    pub current_weight: f32,
     /// What color should the shadow have?
     pub color: Hsla,
     /// How should it be offset from its element?
@@ -959,12 +965,22 @@ pub struct TextShadow {
 }
 
 impl BoxShadow {
+    /// The used color of this shadow.
+    pub fn resolved_color(&self, current: impl FnOnce() -> Hsla) -> Hsla {
+        match self.current_weight {
+            0. => self.color,
+            1. => current(),
+            t => self.color.mix_premultiplied(current(), t),
+        }
+    }
+
     /// Creates a new [`BoxShadow`] with the given offset and color, matching the order
     /// of the CSS `box-shadow` property. Use the builder methods to set blur radius,
     /// spread radius, and inset.
     pub fn new(offset_x: Pixels, offset_y: Pixels, color: Hsla) -> Self {
         Self {
             color,
+            current_weight: 0.,
             offset: point(offset_x, offset_y),
             blur_radius: px(0.),
             spread_radius: px(0.),
@@ -1183,6 +1199,8 @@ impl std::hash::Hash for TabSize {
 /// ([`TextStyle::wrap`]). Part of the line layout cache's key.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct TextWrap {
+    /// Distribute spare width on soft-wrapped lines.
+    pub justify: bool,
     /// Balance at most six soft lines.
     pub balance: bool,
     /// Offset of the first line in logical pixels.
@@ -1208,6 +1226,7 @@ impl TextWrap {
     /// keeps for its callers, a text field among them (a `<textarea>` is
     /// `overflow-wrap: break-word` in every browser's UA sheet).
     pub const BREAK_WORD: Self = Self {
+        justify: false,
         balance: false,
         indent: px(0.),
         overflow_wrap: OverflowWrap::BreakWord,
@@ -1265,12 +1284,17 @@ pub enum TextAlign {
 
     /// Align the text to the right of the element
     Right,
+    /// Spread words across each soft-wrapped line.
+    Justify,
 }
 
 /// Paints a mask's layers into the border box it is given. With a tint (always
 /// opaque), the layers paint in that colour as the element's whole picture
 /// ([`VnMask::tint_leaf`]).
-pub type VnMaskPainter = std::rc::Rc<dyn Fn(Bounds<Pixels>, Option<Hsla>, &mut Window, &mut App)>;
+pub type VnMaskPainter = std::rc::Rc<dyn Fn(VnMaskBoxes, Option<Hsla>, &mut Window, &mut App)>;
+
+/// Border, padding and content reference boxes at used size.
+pub type VnMaskBoxes = [(Bounds<Pixels>, Corners<Pixels>); 3];
 
 /// CSS `mask`: the element's painting, subtree included, is multiplied by the
 /// alpha (or luminance) of what `paint` draws over its border box.
@@ -1283,6 +1307,9 @@ pub struct VnMask {
     /// drawn tinted: a solid background then paints as the mask in its colour,
     /// without an isolated layer.
     pub tint_leaf: bool,
+    /// A no-clip layer can cover ink outside the border box.
+    #[serde(default)]
+    pub no_clip: bool,
     /// Identifies what `paint` draws, for comparing styles.
     pub key: u64,
     /// Draws the layers; no painter, no mask.
@@ -1296,6 +1323,7 @@ impl std::fmt::Debug for VnMask {
         f.debug_struct("VnMask")
             .field("luminance", &self.luminance)
             .field("tint_leaf", &self.tint_leaf)
+            .field("no_clip", &self.no_clip)
             .field("key", &self.key)
             .finish_non_exhaustive()
     }
@@ -1303,7 +1331,10 @@ impl std::fmt::Debug for VnMask {
 
 impl PartialEq for VnMask {
     fn eq(&self, other: &Self) -> bool {
-        (self.luminance, self.tint_leaf, self.key) == (other.luminance, other.tint_leaf, other.key)
+        self.luminance == other.luminance
+            && self.tint_leaf == other.tint_leaf
+            && self.no_clip == other.no_clip
+            && self.key == other.key
     }
 }
 
@@ -1501,6 +1532,7 @@ impl TextStyle {
     /// vue-native fork: the line-breaking rules of this style.
     pub fn wrap(&self) -> TextWrap {
         TextWrap {
+            justify: self.text_align == TextAlign::Justify,
             balance: self.vn_balance,
             indent: px(0.),
             overflow_wrap: self.overflow_wrap,
@@ -2051,6 +2083,11 @@ impl Style {
         }
     }
 
+    pub(crate) fn vn_mask_boxes(&self, bounds: Bounds<Pixels>, rem: Pixels) -> VnMaskBoxes {
+        [VnClipBox::Border, VnClipBox::Padding, VnClipBox::Content]
+            .map(|b| self.vn_clip_box(b, bounds, rem))
+    }
+
     /// vue-native fork: a `clip-path` reference box and its rounded corners,
     /// for the border box `bounds`. Inside the border box a corner loses the
     /// larger of its two insets, as `overflow_mask` rounds the padding box;
@@ -2195,12 +2232,17 @@ impl Style {
                     {
                         if !tint.is_transparent() {
                             window.with_element_opacity(Some(tint.a), |window| {
-                                paint(bounds, Some(Hsla { a: 1., ..tint }), window, cx)
+                                paint(
+                                    self.vn_mask_boxes(bounds, window.rem_size()),
+                                    Some(Hsla { a: 1., ..tint }),
+                                    window,
+                                    cx,
+                                )
                             });
                         }
                         return continuation(window, cx);
                     }
-                    window.vn_with_mask(self.vn_mask.as_ref(), bounds, cx, |window, cx| {
+                    window.vn_with_mask(self, bounds, cx, |window, cx| {
                         window.vn_with_color_matrix(self.vn_color_matrix, |window| {
                             window.vn_with_isolation(self.vn_isolate, |window| {
                                 self.paint_shaded(bounds, element, window, cx, continuation)
@@ -2458,6 +2500,7 @@ impl Style {
                 corner_radii,
                 self.vn_corner_shapes,
                 &self.box_shadow,
+                self.text.color,
                 self.vn_shadow_under_box,
             );
         }
@@ -2521,6 +2564,7 @@ impl Style {
                 corner_radii,
                 self.vn_corner_shapes,
                 &self.box_shadow,
+                self.text.color,
             );
         }
 
@@ -2531,6 +2575,10 @@ impl Style {
         if self.is_border_visible() {
             let border_widths = self.border_widths.to_pixels(rem_size);
             let colors = self.vn_resolved_border_colors();
+            let style = BorderStyle::sides(
+                self.vn_border_styles
+                    .map(|s| s.map_or(self.border_style, BorderStyle::from)),
+            );
             if colors.top == colors.right
                 && colors.top == colors.bottom
                 && colors.top == colors.left
@@ -2542,7 +2590,7 @@ impl Style {
                         Hsla::transparent_black(),
                         border_widths,
                         colors.top,
-                        self.border_style,
+                        style,
                     )
                     .corner_shapes(self.vn_corner_shapes),
                 );
@@ -2584,7 +2632,7 @@ impl Style {
                                 Hsla::transparent_black(),
                                 border_widths,
                                 color,
-                                self.border_style,
+                                style,
                             )
                             .corner_shapes(self.vn_corner_shapes),
                         );
@@ -2752,6 +2800,7 @@ impl Default for Style {
             border_color: None,
             vn_border_colors: Edges::default(),
             border_style: BorderStyle::default(),
+            vn_border_styles: Edges::default(),
             corner_radii: Corners::default(),
             box_shadow: Default::default(),
             vn_shadow_under_box: false,
@@ -2802,6 +2851,19 @@ impl Default for Style {
     }
 }
 
+/// The edges decorated by an underline run.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(JsonSchema))]
+pub enum DecorationLines {
+    /// Below the baseline.
+    #[default]
+    Under,
+    /// Above the ascent.
+    Over,
+    /// Both edges.
+    Both,
+}
+
 /// The properties that can be applied to an underline.
 #[derive(Refineable, Copy, Clone, Default, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(JsonSchema))]
@@ -2812,8 +2874,12 @@ pub struct UnderlineStyle {
     /// The color of the underline.
     pub color: Option<Hsla>,
 
-    /// Whether the underline should be wavy, like in a spell checker.
-    pub wavy: bool,
+    /// The line pattern.
+    #[serde(default)]
+    pub style: crate::DecorationStyle,
+    /// The decorated text edges.
+    #[serde(default)]
+    pub lines: DecorationLines,
 
     /// How far BELOW its default position the line sits — CSS
     /// `text-underline-offset`. Zero keeps the position the font's own metrics
@@ -2825,6 +2891,9 @@ pub struct UnderlineStyle {
 #[derive(Refineable, Copy, Clone, Default, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(JsonSchema))]
 pub struct StrikethroughStyle {
+    /// The line pattern.
+    #[serde(default)]
+    pub style: crate::DecorationStyle,
     /// The thickness of the strikethrough.
     pub thickness: Pixels,
 
@@ -3345,6 +3414,7 @@ mod tests {
         let style_b = HighlightStyle {
             color: Some(red()),
             strikethrough: Some(StrikethroughStyle {
+                style: Default::default(),
                 thickness: px(2.),
                 color: Some(blue()),
             }),
@@ -3355,7 +3425,8 @@ mod tests {
             underline: Some(UnderlineStyle {
                 thickness: px(2.),
                 color: Some(red()),
-                wavy: true,
+                style: crate::DecorationStyle::Wavy,
+                lines: Default::default(),
                 offset: px(0.),
             }),
         };
@@ -3378,6 +3449,7 @@ mod tests {
         let style_d = HighlightStyle {
             color: Some(blue().alpha(0.7)),
             strikethrough: Some(StrikethroughStyle {
+                style: Default::default(),
                 thickness: px(4.),
                 color: Some(crate::red()),
             }),
@@ -3388,7 +3460,8 @@ mod tests {
             underline: Some(UnderlineStyle {
                 thickness: px(4.),
                 color: None,
-                wavy: false,
+                style: crate::DecorationStyle::Solid,
+                lines: Default::default(),
                 offset: px(0.),
             }),
         };
@@ -3396,6 +3469,7 @@ mod tests {
         let expected_style = HighlightStyle {
             color: Some(red().blend(blue().alpha(0.7))),
             strikethrough: Some(StrikethroughStyle {
+                style: Default::default(),
                 thickness: px(4.),
                 color: Some(red()),
             }),
@@ -3407,7 +3481,8 @@ mod tests {
             underline: Some(UnderlineStyle {
                 thickness: px(4.),
                 color: None,
-                wavy: false,
+                style: crate::DecorationStyle::Solid,
+                lines: Default::default(),
                 offset: px(0.),
             }),
         };
@@ -3649,6 +3724,7 @@ mod vn_mask_ring_tests {
                 .border_color(Hsla::white())
                 .bg(Hsla::red())
                 .shadow(vec![BoxShadow {
+                    current_weight: 0.,
                     color: Hsla::black(),
                     offset: point(px(0.), px(4.)),
                     blur_radius: px(8.),
@@ -4209,6 +4285,7 @@ mod vn_clip_path_tests {
                 .border_2()
                 .border_color(Hsla::white())
                 .shadow(vec![BoxShadow {
+                    current_weight: 0.,
                     color: Hsla::black(),
                     offset: point(px(0.), px(4.)),
                     blur_radius: px(8.),
@@ -4488,13 +4565,23 @@ mod vn_clip_path_tests {
             .unwrap();
     }
 
+    #[test]
+    fn mask_clipping_participates_in_style_equality() {
+        let mask = quad_mask(false);
+        let mut unclipped = mask.clone();
+        unclipped.no_clip = true;
+        assert_ne!(mask, unclipped);
+    }
+
     fn quad_mask(tint_leaf: bool) -> crate::VnMask {
         crate::VnMask {
             luminance: false,
             tint_leaf,
+            no_clip: false,
             key: 1,
             paint: Some(std::rc::Rc::new(
-                |bounds, tint, window: &mut Window, _: &mut crate::App| {
+                |boxes, tint, window: &mut Window, _: &mut crate::App| {
+                    let bounds = boxes[0].0;
                     let half = Bounds::new(
                         bounds.origin,
                         size(bounds.size.width / 2., bounds.size.height),
