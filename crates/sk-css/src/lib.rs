@@ -9457,6 +9457,16 @@ mod tests {
             "a property sk-css maps"
         );
         assert_eq!(
+            applies(
+                "@supports (display: grid-lanes) and (fit-tolerance: 5%) { .box { opacity: 0.5 } }"
+            ),
+            Some(0.5)
+        );
+        assert_eq!(
+            applies("@supports (grid-lanes-direction: across) { .box { opacity: 0.5 } }"),
+            None
+        );
+        assert_eq!(
             applies("@supports (shape-outside: none) { .box { opacity: 0.5 } }"),
             None,
             "a property it does not"
@@ -9816,6 +9826,35 @@ mod tests {
 
     const SPIN: &str = "@keyframes spin { from { opacity: 0 } to { opacity: 1 } } \
                         .box { animation: spin 1000ms linear }";
+
+    #[test]
+    fn display_resets_and_lane_values_keep_source_order() {
+        use gpui::Display::{Flex, GridLanes, None as Hidden};
+        for keyword in ["initial", "unset", "revert", "inherit"] {
+            for value in [keyword.to_string(), format!("var(--missing, {keyword})")] {
+                let state = animated(&format!(".box {{display:inline-flex;display:{value}}}"));
+                if matches!(keyword, "initial" | "unset") {
+                    assert_eq!(state.base.display, None, "{value}");
+                    assert_eq!(state.extras.inline_level, None, "{value}");
+                    assert_eq!(state.extras.inline_flow, None, "{value}");
+                } else {
+                    assert_eq!(state.base.display, Some(Flex), "{value}");
+                    assert_eq!(state.extras.inline_level, Some(true), "{value}");
+                }
+            }
+        }
+        for (first, last, expected) in [
+            ("none", "grid-lanes", GridLanes),
+            ("grid-lanes", "none", Hidden),
+        ] {
+            for a in [first.to_string(), format!("var(--missing, {first})")] {
+                for b in [last.to_string(), format!("var(--missing, {last})")] {
+                    let state = animated(&format!(".box {{display:{a};display:{b}}}"));
+                    assert_eq!(state.base.display, Some(expected), "{a} then {b}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn dynamic_positions_and_decoration_color_respect_later_declarations() {

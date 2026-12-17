@@ -164,6 +164,15 @@ where
     }
 }
 
+/// Used lane track edges in logical pixels relative to the container border box.
+#[derive(Clone, Debug)]
+pub struct GridLaneTracks {
+    /// Columns stack downwards, rows stack across.
+    pub columns: bool,
+    /// Track intervals, including collapsed auto-fit tracks.
+    pub positions: Vec<std::ops::Range<f32>>,
+}
+
 pub struct TaffyLayoutEngine {
     taffy: TaffyTree<NodeContext>,
     contexts: SecondaryMap<DefaultKey, KeyedContext>,
@@ -366,7 +375,12 @@ impl TaffyLayoutEngine {
     /// CSS's order-modified document order for a flex or grid container's children; `None` when
     /// it is document order.
     fn order_modified(&self, style: &Style, children: &[LayoutId]) -> Option<Vec<LayoutId>> {
-        if self.orders.is_empty() || !matches!(style.display, Display::Flex | Display::Grid) {
+        if self.orders.is_empty()
+            || !matches!(
+                style.display,
+                Display::Flex | Display::Grid | Display::GridLanes
+            )
+        {
             return None;
         }
         let order = |id: &LayoutId| self.orders.get(id).copied().unwrap_or(0);
@@ -1104,10 +1118,7 @@ impl TaffyLayoutEngine {
             }
         }
         let layout = self.taffy.unrounded_layout(parent);
-        let grid = match self.taffy.detailed_layout_info(parent) {
-            DetailedLayoutInfo::Grid(grid) => Some(grid),
-            _ => None,
-        };
+        let info = self.taffy.detailed_layout_info(parent);
         let (w, h) = if absolute {
             let rtl = self.taffy.style(parent).ok()?.direction.is_rtl();
             let padding = TaffyRect {
@@ -1118,18 +1129,27 @@ impl TaffyLayoutEngine {
                 top: layout.border.top,
                 bottom: layout.size.height - layout.border.bottom - layout.scrollbar_size.height,
             };
-            let area = if let Some(grid) = grid {
-                grid.resolve_absolute_grid_area(
+            let direction = self.taffy.style(parent).ok()?.direction;
+            let area = match info {
+                DetailedLayoutInfo::Grid(grid) => grid.resolve_absolute_grid_area(
                     child.grid_row.clone(),
                     child.grid_column.clone(),
-                    self.taffy.style(parent).ok()?.direction,
+                    direction,
                     padding,
-                )
-            } else {
-                padding
+                ),
+                DetailedLayoutInfo::GridLanes(lanes) => lanes.resolve_absolute_grid_area(
+                    child.grid_row.clone(),
+                    child.grid_column.clone(),
+                    direction,
+                    padding,
+                ),
+                _ => padding,
             };
             (area.right - area.left, area.bottom - area.top)
-        } else if let Some(grid) = grid {
+        } else if matches!(
+            info,
+            DetailedLayoutInfo::Grid(_) | DetailedLayoutInfo::GridLanes(_)
+        ) {
             // Taffy stores grid areas in the source order of its visible, in-flow children.
             let index = self
                 .taffy
@@ -1140,8 +1160,25 @@ impl TaffyLayoutEngine {
                     })
                 })
                 .position(|id| id == node)?;
-            let (_, area) = grid.item_grid_area(index)?;
-            (area.width, area.height)
+            match info {
+                DetailedLayoutInfo::Grid(grid) => {
+                    let (_, area) = grid.item_grid_area(index)?;
+                    (area.width, area.height)
+                }
+                DetailedLayoutInfo::GridLanes(lanes) => {
+                    let item = lanes.items.get(index)?;
+                    let first = lanes.tracks.positions.get(item.start as usize - 1)?;
+                    let last = lanes.tracks.positions.get(item.end as usize - 2)?;
+                    let span = first.end.max(last.end) - first.start.min(last.start);
+                    // The stacking axis has no tracks and supplies no definite percentage basis.
+                    if lanes.columns().is_some() {
+                        (span, 0.)
+                    } else {
+                        (0., span)
+                    }
+                }
+                _ => return None,
+            }
         } else {
             (
                 layout.content_box_width() - layout.scrollbar_size.width,
@@ -1160,6 +1197,25 @@ impl TaffyLayoutEngine {
         self.absolute_outer_origins
             .get(&id)
             .map(|(origin, _)| *origin)
+    }
+
+    pub(crate) fn grid_lane_tracks(&self, id: LayoutId, scale: f32) -> Option<GridLaneTracks> {
+        let taffy::DetailedLayoutInfo::GridLanes(info) = self.taffy.detailed_layout_info(id.0)
+        else {
+            return None;
+        };
+        if self.taffy.style(id.0).ok()?.display != taffy::Display::GridLanes {
+            return None;
+        }
+        Some(GridLaneTracks {
+            columns: info.columns().is_some(),
+            positions: info
+                .tracks
+                .positions
+                .iter()
+                .map(|line| line.start / scale..line.end / scale)
+                .collect(),
+        })
     }
 
     /// vue-native fork: a laid-out node's border-box size before snapping, in logical pixels.
@@ -1383,6 +1439,8 @@ layout_style! {
     vn_exact_size: Option<Size<Pixels>>,
     vn_grid_auto_cols: Option<Vec<crate::GridTrack>>,
     vn_grid_auto_flow: Option<crate::GridAutoFlow>,
+    vn_grid_lanes_direction: Option<crate::GridLanesDirection>,
+    vn_fit_tolerance: Option<crate::FitTolerance>,
     vn_grid_auto_rows: Option<Vec<crate::GridTrack>>,
     vn_grid_cols: Option<Vec<crate::GridTrack>>,
     vn_grid_cols_auto: Option<crate::GridAutoRepeat>,
@@ -1647,6 +1705,20 @@ impl LayoutStyle {
                         .collect()
                 })
                 .unwrap_or_default(),
+            grid_lanes_direction: match self.vn_grid_lanes_direction.unwrap_or_default() {
+                crate::GridLanesDirection::Normal => taffy::GridLanesDirection::Normal,
+                crate::GridLanesDirection::Row => taffy::GridLanesDirection::Row,
+                crate::GridLanesDirection::Column => taffy::GridLanesDirection::Column,
+            },
+            fit_tolerance: match self.vn_fit_tolerance.unwrap_or_default() {
+                crate::FitTolerance::Normal => {
+                    taffy::FitTolerance::length(f32::from(rem_size) * scale_factor)
+                }
+                crate::FitTolerance::Infinite => taffy::FitTolerance::INFINITE,
+                crate::FitTolerance::Length(value) => {
+                    taffy::FitTolerance(value.to_taffy(rem_size, scale_factor))
+                }
+            },
             grid_auto_flow: match self.vn_grid_auto_flow.unwrap_or_default() {
                 crate::GridAutoFlow::Row => taffy::GridAutoFlow::Row,
                 crate::GridAutoFlow::Column => taffy::GridAutoFlow::Column,
@@ -2564,6 +2636,47 @@ mod tests {
         assert!(
             node_counts.windows(2).all(|pair| pair[0] == pair[1]),
             "{node_counts:?}"
+        );
+    }
+
+    #[test]
+    fn percentage_basis_uses_the_lane_span_and_absolute_area() {
+        use taffy::prelude::TaffyMaxContent;
+        let mut engine = TaffyLayoutEngine::new();
+        let mut make =
+            |style, children: &[LayoutId]| engine.request_layout(style, Pixels(16.), 2., children);
+        let child = make(Style::default(), &[]);
+        let mut placed = Style::default();
+        placed.grid_location.get_or_insert_default().column =
+            crate::GridPlacement::Line(2)..crate::GridPlacement::Line(3);
+        placed.position = crate::Position::Absolute;
+        let abs = make(placed, &[]);
+        let parent = make(
+            Style {
+                display: Display::GridLanes,
+                size: size(Pixels(210.).into(), Pixels(80.).into()),
+                gap: size(Pixels(10.).into(), Pixels(10.).into()),
+                vn_grid_cols: Some(vec![
+                    crate::GridTrack::fixed(crate::GridTrackSize::Px(100.));
+                    2
+                ]),
+                ..Default::default()
+            },
+            &[child, abs],
+        );
+        engine
+            .taffy
+            .compute_layout(parent.into(), TaffySize::MAX_CONTENT)
+            .unwrap();
+        engine.layout_bounds(child, 2.);
+        engine.layout_bounds(abs, 2.);
+        assert_eq!(
+            engine.percentage_basis(child, 2.),
+            Some(size(Pixels(100.), Pixels(0.)))
+        );
+        assert_eq!(
+            engine.percentage_basis(abs, 2.),
+            Some(size(Pixels(100.), Pixels(80.)))
         );
     }
 

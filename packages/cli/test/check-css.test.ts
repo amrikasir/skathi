@@ -76,6 +76,13 @@ describe("CSS the engine does not apply (SK4xxx)", () => {
     expect(code("filter", "url(#shadow)")).toBeNull();
     expect(code("filter", "drop-shadow(0 1px 2px red)")).toBe("SK4006");
     expect(code("width", "FIT-CONTENT")).toBeNull();
+    expect(code("display", "grid-lanes")).toBeNull();
+    expect(code("display", "block grid-lanes")).toBeNull();
+    expect(code("display", "inline grid-lanes")).toBe("SK4006");
+    expect(code("grid-template-columns", "repeat(auto-fill, auto)")).toBe("SK4002");
+    expect(code("display", "inline-grid-lanes")).toBe("SK4006");
+    expect(code("grid-lanes-direction", "row")).toBeNull();
+    expect(code("fit-tolerance", "5%")).toBeNull();
     expect(code("order", "calc(12 * -1)")).toBeNull();
     expect(code("grid-column-end", "calc(1 * -1)")).toBeNull();
     expect(code("z-index", "calc(10 * -1)")).toBeNull();

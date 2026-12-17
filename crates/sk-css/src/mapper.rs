@@ -123,8 +123,13 @@ impl RadiusInherit {
     }
 }
 
+type TrackList = (Vec<gpui::GridTrack>, gpui::GridAutoRepeat);
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Extras {
+    // Keep the ordinary template as a fallback until the cascaded display is known.
+    #[doc(hidden)]
+    pub lane_templates: [Option<Option<Rc<TrackList>>>; 2],
     pub object_fit: Option<ObjectFit>,
     /// `None` means undeclared, which lets the renderer inherit the parent's value; `Some(None)` is
     /// an explicit opt-out.
@@ -748,7 +753,34 @@ impl OutlinePatch {
 }
 
 impl Extras {
+    /// Apply intrinsic auto-repeat only to grid lanes, retaining the last ordinary template elsewhere.
+    pub fn resolve_lane_templates(
+        &self,
+        r: &mut StyleRefinement,
+        mut warn: impl FnMut(&'static str),
+    ) {
+        for (axis, template) in self.lane_templates.iter().enumerate() {
+            let Some(Some(template)) = template else {
+                continue;
+            };
+            if r.display != Some(gpui::Display::GridLanes) {
+                warn(LANE_ONLY[axis]);
+            } else if axis == 0 {
+                r.vn_grid_cols = Some(template.0.clone());
+                r.vn_grid_cols_auto = Some(template.1);
+            } else {
+                r.vn_grid_rows = Some(template.0.clone());
+                r.vn_grid_rows_auto = Some(template.1);
+            }
+        }
+    }
+
     pub(crate) fn refine(&mut self, other: &Extras) {
+        for (dst, src) in self.lane_templates.iter_mut().zip(&other.lane_templates) {
+            if src.is_some() {
+                dst.clone_from(src)
+            }
+        }
         if other.object_fit.is_some() {
             self.object_fit = other.object_fit;
         }
@@ -1285,7 +1317,7 @@ fn channel(
                 let color = paint_channels(later);
                 (color != 0 && color & paint_channels(name) != 0)
                     || overlaps_shorthand(name, later)
-                    || (matches!(later, "order" | "z-index") && name == later)
+                    || (matches!(later, "display" | "order" | "z-index") && name == later)
                     || (grid_lines(later) & grid_lines(name) != 0)
                     || (matches!(later, "text-decoration" | "text-decoration-color")
                         && matches!(name.as_str(), "text-decoration" | "text-decoration-color"))
@@ -1368,6 +1400,15 @@ fn channel(
                 Some(v) => Channel::Custom(COLOR_SCHEME.to_string(), v),
                 None => Channel::Static,
             }
+        }
+        Property::Unparsed(u)
+            if matches!(
+                u.property_id,
+                PropertyId::Display | PropertyId::GridAutoFlow
+            ) && !has_substitution(&u.value)
+                && !is_css_wide_keyword(&u.value) =>
+        {
+            Channel::Static
         }
         Property::Unparsed(u)
             if matches!(u.property_id, PropertyId::ClipPath(_)) && !has_substitution(&u.value) =>
@@ -1803,6 +1844,10 @@ pub(crate) fn apply_dynamic(
     let value = siblings.unwrap_or(value);
     if reset_to_default(name, value.trim(), r) {
         set_paint_inheritance(r, paint_channels(name), false);
+        if name == "display" {
+            x.inline_level = None;
+            x.inline_flow = None;
+        }
         if matches!(name, "background" | "background-image") {
             x.background_images = None;
             x.background_urls = None;
@@ -1874,8 +1919,12 @@ pub fn parse_inline_full(
     diagnostics: &mut Vec<String>,
 ) -> (StyleRefinement, Vec<TransitionSpec>, Extras) {
     let inline = parse_inline_style(body, diagnostics);
+    let mut r = inline.refinement.map(|r| (*r).clone()).unwrap_or_default();
+    inline
+        .extras
+        .resolve_lane_templates(&mut r, |msg| unsupported(diagnostics, msg));
     (
-        inline.refinement.map(|r| (*r).clone()).unwrap_or_default(),
+        r,
         inline.transitions.map(|t| (*t).clone()).unwrap_or_default(),
         inline.extras,
     )
@@ -3388,9 +3437,41 @@ const NO_AUTO_REPEAT: gpui::GridAutoRepeat = gpui::GridAutoRepeat {
     len: 0,
 };
 
-fn grid_tracks(
-    v: &lightningcss::properties::grid::TrackSizing,
-) -> Option<(Vec<gpui::GridTrack>, gpui::GridAutoRepeat)> {
+fn fit_tolerance(value: &str) -> Option<gpui::FitTolerance> {
+    use gpui::FitTolerance;
+    use lightningcss::traits::Parse;
+    if value.eq_ignore_ascii_case("normal") {
+        return Some(FitTolerance::Normal);
+    }
+    if value.eq_ignore_ascii_case("infinite") {
+        return Some(FitTolerance::Infinite);
+    }
+    if value.parse::<f32>().is_ok_and(|v| v != 0.) {
+        return None;
+    }
+    let parsed = LengthPercentage::parse_string(value).ok()?;
+    let (fraction, pixels) = lp_linear(&parsed)?;
+    if !fraction.is_finite() || !pixels.is_finite() {
+        return None;
+    }
+    if fraction < 0. || pixels < 0. {
+        // The parser can fold a calculation into a negative literal.
+        if !value.contains('(') {
+            return None;
+        }
+        if fraction <= 0. && pixels <= 0. {
+            return Some(FitTolerance::Length(px(0.).into()));
+        }
+    }
+    Some(FitTolerance::Length(lp_definite(&parsed)?))
+}
+
+const LANE_ONLY: [&str; 2] = [
+    "grid-template-columns has an unsupported track list. Use a fixed track for auto-repeat or set display: grid-lanes.",
+    "grid-template-rows has an unsupported track list. Use a fixed track for auto-repeat or set display: grid-lanes.",
+];
+
+fn grid_tracks(v: &lightningcss::properties::grid::TrackSizing) -> Option<TrackList> {
     use lightningcss::properties::grid::{RepeatCount, TrackListItem, TrackSizing};
     let TrackSizing::TrackList(list) = v else {
         return None;
@@ -3434,7 +3515,16 @@ fn grid_tracks(
     if out.is_empty() {
         return None;
     }
-    if auto.is_some() && !out.iter().all(fixed_track) {
+    if let Some(run) = auto
+        && !out.iter().enumerate().all(|(index, track)| {
+            use gpui::GridTrackSize::{Auto, MaxContent, MinContent};
+            let intrinsic = |size| matches!(size, Auto | MinContent | MaxContent);
+            fixed_track(track)
+                || ((run.start as usize..run.start as usize + run.len as usize).contains(&index)
+                    && intrinsic(track.min)
+                    && intrinsic(track.max))
+        })
+    {
         return None;
     }
     Some((out, auto.unwrap_or(NO_AUTO_REPEAT)))
@@ -6743,48 +6833,56 @@ fn apply_with_interpolation(
         GridTemplateColumns(lightningcss::properties::grid::TrackSizing::None) => {
             r.grid_cols = Some(gpui::GridTemplate::default());
             r.vn_grid_cols = Some(Vec::new());
+            x.lane_templates[0] = Some(None);
         }
         GridTemplateColumns(v) => match grid_template(v) {
             Some(t) => {
                 r.grid_cols = Some(t);
                 r.vn_grid_cols = Some(Vec::new());
+                x.lane_templates[0] = Some(None);
             }
             None => match grid_tracks(v) {
+                Some((tracks, auto)) if auto.len != 0 && !tracks.iter().all(fixed_track) => {
+                    x.lane_templates[0] = Some(Some(Rc::new((tracks, auto))));
+                }
                 Some((tracks, auto)) => {
+                    x.lane_templates[0] = Some(None);
                     r.vn_grid_cols = Some(tracks);
                     r.vn_grid_cols_auto = Some(auto);
                 }
                 None => unsupported(
                     diagnostics,
-                    "grid-template-columns — `fit-content()`, named lines, a `calc()` breadth \
-                     with a percentage in it, and a `repeat(auto-fill|auto-fit, …)` next to a \
-                     track that is not fixed-size (invalid CSS) are not modelled; every track \
-                     list of lengths, percentages, `auto`, `min-content`, `max-content`, \
-                     `<flex>`, `minmax()` and `repeat()` (counted or auto) is",
+                    "grid-template-columns has an unsupported track list. Use numbered lines and \
+                     plain track sizes. For auto-fill or auto-fit, repeat fixed or intrinsic \
+                     sizes and give surrounding tracks a fixed minimum or maximum.",
                 ),
             },
         },
         GridTemplateRows(lightningcss::properties::grid::TrackSizing::None) => {
             r.grid_rows = Some(gpui::GridTemplate::default());
             r.vn_grid_rows = Some(Vec::new());
+            x.lane_templates[1] = Some(None);
         }
         GridTemplateRows(v) => match grid_template(v) {
             Some(t) => {
                 r.grid_rows = Some(t);
                 r.vn_grid_rows = Some(Vec::new());
+                x.lane_templates[1] = Some(None);
             }
             None => match grid_tracks(v) {
+                Some((tracks, auto)) if auto.len != 0 && !tracks.iter().all(fixed_track) => {
+                    x.lane_templates[1] = Some(Some(Rc::new((tracks, auto))));
+                }
                 Some((tracks, auto)) => {
+                    x.lane_templates[1] = Some(None);
                     r.vn_grid_rows = Some(tracks);
                     r.vn_grid_rows_auto = Some(auto);
                 }
                 None => unsupported(
                     diagnostics,
-                    "grid-template-rows — `fit-content()`, named lines, a `calc()` breadth with \
-                     a percentage in it, and a `repeat(auto-fill|auto-fit, …)` next to a track \
-                     that is not fixed-size (invalid CSS) are not modelled; every track list of \
-                     lengths, percentages, `auto`, `min-content`, `max-content`, `<flex>`, \
-                     `minmax()` and `repeat()` (counted or auto) is",
+                    "grid-template-rows has an unsupported track list. Use numbered lines and \
+                     plain track sizes. For auto-fill or auto-fit, repeat fixed or intrinsic \
+                     sizes and give surrounding tracks a fixed minimum or maximum.",
                 ),
             },
         },
@@ -7275,6 +7373,34 @@ fn apply_with_interpolation(
         Filter(list, _) => apply_filter(list, x, diagnostics),
         BackdropFilter(list, _) => apply_backdrop_filter(list, r, diagnostics),
         Custom(c) => match &c.name {
+            lightningcss::properties::custom::CustomPropertyName::Unknown(name)
+                if name.0.eq_ignore_ascii_case("fit-tolerance") =>
+            {
+                if let Some(tolerance) = value_text(p).and_then(|v| fit_tolerance(v.trim())) {
+                    r.vn_fit_tolerance = Some(tolerance);
+                } else {
+                    unsupported(diagnostics, "fit-tolerance expects normal, infinite or a nonnegative length or percentage");
+                }
+            }
+            lightningcss::properties::custom::CustomPropertyName::Unknown(name)
+                if name.0.eq_ignore_ascii_case("grid-lanes-direction") =>
+            {
+                use gpui::GridLanesDirection as D;
+                let axis = if single_ident_is(&c.value, "normal") {
+                    D::Normal
+                } else if single_ident_is(&c.value, "row") {
+                    D::Row
+                } else if single_ident_is(&c.value, "column") {
+                    D::Column
+                } else {
+                    unsupported(
+                        diagnostics,
+                        "grid-lanes-direction expects normal, row or column",
+                    );
+                    return;
+                };
+                r.vn_grid_lanes_direction = Some(axis);
+            }
             lightningcss::properties::custom::CustomPropertyName::Unknown(name)
                 if let Some(property) = crate::text_box::property(name.0.as_ref()) =>
             {
@@ -8299,6 +8425,39 @@ fn apply_unparsed(
     x: &mut Extras,
     diagnostics: &mut Vec<String>,
 ) -> bool {
+    if matches!(u.property_id, PropertyId::Display) {
+        use lightningcss::properties::custom::{Token, TokenOrValue};
+        let mut words = u
+            .value
+            .0
+            .iter()
+            .filter(|t| !matches!(t, TokenOrValue::Token(Token::WhiteSpace(_))));
+        let mut ident = || match words.next()? {
+            TokenOrValue::Token(Token::Ident(s)) => Some(s.as_ref()),
+            _ => Some(""),
+        };
+        let lanes = match (ident(), ident(), ident()) {
+            (Some(a), None, None) if a.eq_ignore_ascii_case("inline-grid-lanes") => Some(true),
+            (Some(a), None, None) if a.eq_ignore_ascii_case("grid-lanes") => Some(false),
+            (Some(a), Some(b), None)
+                if b.eq_ignore_ascii_case("grid-lanes")
+                    && (a.eq_ignore_ascii_case("block") || a.eq_ignore_ascii_case("inline")) =>
+            {
+                Some(a.eq_ignore_ascii_case("inline"))
+            }
+            _ => None,
+        };
+        if let Some(inline) = lanes {
+            r.display = Some(gpui::Display::GridLanes);
+            x.inline_level = Some(inline);
+            x.inline_flow = Some(false);
+            return true;
+        }
+    }
+    if matches!(u.property_id, PropertyId::GridAutoFlow) && single_ident_is(&u.value, "dense") {
+        r.vn_grid_auto_flow = Some(gpui::GridAutoFlow::RowDense);
+        return true;
+    }
     if matches!(
         u.property_id.name(),
         "background" | "background-image" | "mask" | "mask-image"
@@ -9764,13 +9923,76 @@ mod tests {
     fn an_unmodelable_track_list_is_dropped_not_a_wrong_grid() {
         for body in [
             "grid-template-columns: repeat(auto-fill, minmax(120px, 1fr)) 1fr",
-            "grid-template-columns: repeat(auto-fill, auto)",
+            "grid-template-columns: repeat(auto-fill, auto) repeat(auto-fit, 20px)",
+            "grid-template-columns: repeat(auto-fit, 1fr)",
+            "display:grid;grid-template-columns: repeat(auto-fill, auto)",
             "grid-template-columns: fit-content(200px) 1fr",
         ] {
             let (r, _) = map(body);
             assert_eq!(r.grid_cols, None, "{body}");
             assert_eq!(r.vn_grid_cols, None, "{body}");
         }
+    }
+
+    #[test]
+    fn ordinary_grid_keeps_the_last_valid_template() {
+        for value in ["auto", "min-content", "max-content"] {
+            let (r, diagnostics) = map(&format!(
+                "grid-template-columns:repeat(3,100px);\
+                 grid-template-columns:repeat(auto-fill,{value});display:grid"
+            ));
+            assert!(!diagnostics.is_empty());
+            assert_eq!(
+                r.vn_grid_cols.unwrap(),
+                vec![gpui::GridTrack::fixed(gpui::GridTrackSize::Px(100.)); 3]
+            );
+        }
+    }
+
+    #[test]
+    fn grid_lanes_values_are_parsed_and_cascade_in_order() {
+        for (name, value) in [
+            ("display", "grid-lanes"),
+            ("display", "inline-grid-lanes"),
+            ("display", "inline grid-lanes"),
+            ("display", "block grid-lanes"),
+            ("grid-lanes-direction", "row"),
+            ("grid-lanes-direction", "column"),
+            ("grid-lanes-direction", "normal"),
+            ("grid-auto-flow", "dense"),
+            ("fit-tolerance", "infinite"),
+            ("fit-tolerance", "0"),
+            ("fit-tolerance", "normal"),
+            ("fit-tolerance", "2em"),
+            ("fit-tolerance", "10%"),
+            ("fit-tolerance", "calc(-3px)"),
+            ("fit-tolerance", "calc(5% + 2px)"),
+            ("grid-template-columns", "repeat(auto-fill, max-content)"),
+        ] {
+            assert!(crate::catalog::supports(name, value), "{name} {value}");
+        }
+        for (name, value) in [
+            ("display", "grid-lane"),
+            ("display", "grid-lanes row"),
+            ("grid-lanes-direction", "rows"),
+            ("fit-tolerance", "-1px"),
+            ("fit-tolerance", "-1%"),
+            ("fit-tolerance", "1"),
+            ("fit-tolerance", "1px 2px"),
+            ("fit-tolerance", "0garbage"),
+            ("fit-tolerance", "2px solid"),
+            ("fit-tolerance", "infinity"),
+            ("grid-auto-flow", "dense dense"),
+        ] {
+            assert!(!crate::catalog::supports(name, value), "{name} {value}");
+        }
+        let (r, x, _) = map_full("display: inline-grid-lanes; display: flex");
+        assert_eq!(r.display, Some(gpui::Display::Flex));
+        assert_eq!(x.inline_level, Some(false));
+        let r = clean("display:grid; display:grid-lanes; grid-template-columns: repeat(auto-fit,auto); grid-auto-flow:dense");
+        assert_eq!(r.display, Some(gpui::Display::GridLanes));
+        assert!(r.vn_grid_cols_auto.unwrap().fit);
+        assert_eq!(r.vn_grid_auto_flow, Some(gpui::GridAutoFlow::RowDense));
     }
 
     #[test]
