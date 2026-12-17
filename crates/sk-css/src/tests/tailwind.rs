@@ -453,6 +453,91 @@ fn bare_pseudo_parts_do_not_share_ineligible_styles() {
 }
 
 #[test]
+fn transform_box_changes_percentage_translation_and_origin_at_device_scale() {
+    use gpui::{point, px, size, Bounds};
+    let bounds = Bounds::new(point(px(10.), px(10.)), size(px(100.), px(60.)));
+    for (name, width, left) in [
+        ("content-box", 66., 22.),
+        ("fill-box", 66., 22.),
+        ("border-box", 100., 10.),
+        ("view-box", 100., 10.),
+        ("stroke-box", 100., 10.),
+    ] {
+        let cs=animated(&format!(".box {{ border:2px solid; padding: 0 20px 0 10px; transform-box:{name}; transform-origin:0 0; translate:50% 0; scale:2 }}"));
+        let mut style = gpui::Style::default();
+        style.refine(&cs.base);
+        let matrix = style.transform_matrix(bounds, 2.);
+        let at = matrix.apply(point(px(left * 2.), px(24.)));
+        assert_eq!(at.x, px(left * 2. + width), "{name}");
+    }
+}
+
+#[test]
+fn trail_layout_extras() {
+    for args in [&["--page"][..], &["--page", "--nested"]] {
+        let engine = Engine::compile(&generate(args));
+        let mut d = doc();
+        d.nodes[1].1 = "bg-brand border-red-500 outline-blue-500";
+        d.nodes[3].1 = "border-inherit bg-inherit outline-inherit box-decoration-clone [zoom:125%]";
+        let mut colors = cascade(&engine, &d, &Env::default());
+        assert_eq!(colors[2].extras.clone_decoration, Some(true));
+        assert_eq!(colors[2].extras.zoom, Some(1.25));
+        let parent = colors[0].base.clone();
+        resolve_inherited_paint(&mut colors[2], Some(&parent), None);
+        let child = &colors[2].base;
+        assert!(parent.background.is_some());
+        assert_eq!(child.background, parent.background);
+        assert_eq!(child.vn_border_colors, parent.vn_border_colors);
+        assert_eq!(
+            child.vn_outline.unwrap().color,
+            parent.vn_outline.unwrap().color
+        );
+        d.nodes[2].1 =
+            "overflow-auto scrollbar-gutter-both transform-content bg-clip-content outline-2 -outline-offset-2";
+        let states = cascade(&engine, &d, &Env::default());
+        let state = &states[1];
+        assert_eq!(
+            state.extras.scrollbar_gutter,
+            Some(crate::ScrollbarGutter::Both)
+        );
+        assert_eq!(state.base.vn_outline.unwrap().offset, gpui::px(-2.));
+        assert_eq!(
+            state.extras.resolve_background_clips(),
+            vec![gpui::VnClipBox::Content]
+        );
+        assert_eq!(
+            state.base.vn_transform_box,
+            Some(gpui::VnTransformBox::Content)
+        );
+    }
+}
+
+#[test]
+fn nested_trail_length_transitions_in_both_page_builds() {
+    for args in [&["--page"][..], &["--page", "--nested"]] {
+        let engine = Engine::compile(&generate(args));
+        let mut d = doc();
+        d.nodes[2].1 =
+            "trail w-(--trail-length) transition-[--trail-length] duration-300 ease-linear";
+        let before = cascade(&engine, &d, &Env::default());
+        d.nodes[2].1 = "trail complete w-(--trail-length) transition-[--trail-length] duration-300 ease-linear";
+        let after = cascade(&engine, &d, &Env::default());
+        let start = Instant::now();
+        let mut animator = Animator::new();
+        animator.on_computed(2, Some(&before[1]), &after[1], start);
+        let at = start + Duration::from_millis(150);
+        assert_eq!(
+            animator
+                .animated_variable(2, "--trail-length", at)
+                .as_deref(),
+            Some("80px")
+        );
+        let style = animator.overlay(2, &after[1].base, at).unwrap();
+        assert_eq!(style.size.width, Some(gpui::px(80.).into()));
+    }
+}
+
+#[test]
 fn trail_lines() {
     use gpui::{BorderStyle as B, DecorationStyle as D};
     for args in [&["--page"][..], &["--page", "--nested"]] {
