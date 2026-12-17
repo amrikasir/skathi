@@ -382,6 +382,7 @@ pub struct TreeMem {
 pub struct Tree {
     nodes: Vec<Option<Node>>,
     pub(crate) details: crate::details::Details,
+    pub(crate) validation: crate::validation::Observed,
     free: Vec<u32>,
     freed: Vec<u32>,
     pub root: u32,
@@ -737,6 +738,7 @@ impl Tree {
     }
 
     pub fn set_text(&mut self, id: u32, text: String) {
+        crate::validation::text_changed(self, id);
         if let Some(n) = self.node_mut(id) {
             // `:empty` reads whether a text child has data, so a text node gaining its first or
             // losing its last character restyles its element, looking through anchors.
@@ -763,12 +765,14 @@ impl Tree {
     }
 
     pub fn set_element_text(&mut self, id: u32, text: String) {
+        crate::validation::text_changed(self, id);
         let children = match self.node_mut(id) {
             Some(n) => std::mem::take(&mut n.children),
             None => return,
         };
         self.sibling_positions.get_mut().remove(&id);
         for c in children {
+            crate::validation::subtree_changed(self, c, id);
             self.free_subtree(c);
         }
         if let Some(n) = self.node_mut(id) {
@@ -793,7 +797,9 @@ impl Tree {
             return;
         }
         let old_parent = self.node(child).map(|n| n.parent).unwrap_or(0);
+        crate::validation::subtree_changed(self, child, parent);
         if old_parent != 0 {
+            crate::validation::text_changed(self, old_parent);
             let was_bare = self.bare_if_asked(old_parent);
             let at = self.detach(child);
             self.child_list_changed(old_parent, at, false, was_bare);
@@ -863,6 +869,7 @@ impl Tree {
     /// id.
     pub fn remove(&mut self, id: u32) {
         let parent = self.node(id).map(|n| n.parent).unwrap_or(0);
+        crate::validation::subtree_changed(self, id, parent);
         let element = self.node(id).is_some_and(|node| node.kind == Kind::Element);
         let was_bare = self.bare_if_asked(parent);
         let at = self.detach(id);
@@ -988,6 +995,8 @@ impl Tree {
             return;
         };
         self.details.forget(id);
+        self.validation.forget(id);
+        crate::validation::bubble::dismiss(id);
         self.style_nodes.remove(&id);
         self.viewport_inline.remove(&id);
         self.viewport_styles.remove(&id);
@@ -1049,6 +1058,50 @@ impl Tree {
     }
 
     pub fn set_prop(&mut self, id: u32, key: u32, value: Option<String>) {
+        if matches!(
+            self.name(key),
+            "value"
+                | "name"
+                | "id"
+                | "form"
+                | "type"
+                | "disabled"
+                | "readonly"
+                | "required"
+                | "placeholder"
+                | "multiple"
+                | "size"
+                | "min"
+                | "max"
+                | "minlength"
+                | "maxlength"
+                | "pattern"
+                | "step"
+                | ":checked"
+                | ":selected"
+                | "selected"
+                | ":user-validity"
+                | ":user-edited"
+                | ":custom-error"
+                | ":edit-value"
+                | ":pattern-mismatch"
+                | ":value-attribute"
+                | ":has-files"
+        ) && (self.name(key) == "id"
+            || self.node(id).is_some_and(|n| {
+                matches!(
+                    self.name(n.tag),
+                    "input" | "select" | "textarea" | "option" | "button" | "fieldset" | "output"
+                )
+            }))
+            && self.prop(id, self.name(key)) != value.as_deref()
+        {
+            self.validation.invalidate(matches!(
+                self.name(key),
+                "id" | "name" | "form" | "type" | ":checked" | "required"
+            ));
+            crate::validation::bubble::dismiss(id);
+        }
         let name = self.name(key);
         let menu_popup = name == "data-sk-menu-popup";
         let interaction = match name {
@@ -1581,6 +1634,9 @@ impl Tree {
 
     /// Runs once per JS wave that touched the tree, never during a draw.
     pub fn restyle(&mut self, engine: Option<&sk_css::Engine>, env: &sk_css::Env) {
+        for id in crate::validation::changed(self) {
+            self.mark_own_inputs(id, reach_of([(":validity", NameKind::Attr)]));
+        }
         match engine {
             Some(e) => self.restyle_with(e, env),
             // No sheet before the first `__sk_set_stylesheet`: run against an empty one (inline
@@ -3540,6 +3596,25 @@ impl<'t> sk_css::MatchDom for NodeRef<'t> {
     }
     /// An empty `class` reads as absent: the channel cannot tell `class=""` from none.
     fn attr(&self, name: &str) -> Option<&str> {
+        if matches!(
+            name,
+            ":valid"
+                | ":invalid"
+                | ":user-valid"
+                | ":user-invalid"
+                | ":in-range"
+                | ":out-of-range"
+                | ":placeholder-shown"
+        ) {
+            self.note_read(":validity", NameKind::Attr);
+            return crate::validation::matches(
+                self.tree,
+                self.id,
+                name,
+                CASCADE_SUBJECT.get() != 0,
+            )
+            .then_some("");
+        }
         self.note_read(name, NameKind::Attr);
         // `class` rides its own channel (`set_class`), not the property map.
         if name == "class" {
@@ -3650,6 +3725,41 @@ mod tests {
         });
         flush_motion_styles();
         row
+    }
+
+    #[test]
+    fn editing_a_required_field_restyles_only_the_changed_states() {
+        set_stylesheet("form:invalid, fieldset:invalid, input:invalid {opacity:.4} input:invalid + span {opacity:.7}".into());
+        let [form, fields, edited, hint, other] = with_tree(|t| {
+            let root = t.create_root();
+            let mut add = |tag, parent| {
+                let key = t.intern(tag);
+                let id = t.create_element(key);
+                t.insert(id, parent, 0);
+                id
+            };
+            let form = add("form", root);
+            let fields = add("fieldset", form);
+            let edited = add("input", fields);
+            let hint = add("span", fields);
+            let other = add("input", fields);
+            let key = t.intern("required");
+            t.set_prop(edited, key, Some(String::new()));
+            [form, fields, edited, hint, other]
+        });
+        flush_pending_style();
+        let style = |id| read_tree(|t| t.node(id).unwrap().computed.as_ref().unwrap().base.clone());
+        let stable = style(other);
+        for id in [form, fields, edited] {
+            assert_eq!(style(id).opacity, Some(0.4));
+        }
+        assert_eq!(style(hint).opacity, Some(0.7));
+        with_tree(|t| crate::validation::edit(t, edited, Some("A"), false));
+        flush_pending_style();
+        for id in [form, fields, edited, hint] {
+            assert_eq!(style(id).opacity, None, "node {id}");
+        }
+        assert!(std::rc::Rc::ptr_eq(&stable, &style(other)));
     }
 
     #[test]
