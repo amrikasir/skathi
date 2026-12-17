@@ -13,7 +13,7 @@ on:
       tag:
         description: Release tag, thorvg-v<ThorVG version>-<build number>
         required: true
-        default: thorvg-v1.1.2-3
+        default: thorvg-v1.1.2-8
       only:
         description: Build only these keys, comma-separated (empty builds every key)
         required: false
@@ -54,10 +54,6 @@ jobs:
           - os: macos-15
             target: aarch64-apple-darwin
             key: aarch64-apple-darwin
-            rustflags: ""
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
-            key: x86_64-apple-darwin
             rustflags: ""
     env:
       SELECTED: ${{ inputs.only == '' || contains(format(',{0},', inputs.only), format(',{0},', matrix.key)) }}

@@ -125,6 +125,9 @@ fn prebuilt(out_dir: &Path, is_msvc: bool, lib_file: &str) -> Result<bool, Strin
     if !default_features() {
         return Ok(false);
     }
+    if env::var("TARGET").as_deref() == Ok("x86_64-apple-darwin") {
+        fail("No prebuilt ThorVG library for Intel Macs. Set SK_THORVG_FROM_SOURCE=1 to build ThorVG from source or use an Apple silicon Mac.");
+    }
     let manifest = Path::new(&env::var("CARGO_MANIFEST_DIR").unwrap()).join("prebuilt.txt");
     let manifest =
         fs::read_to_string(&manifest).map_err(|e| format!("{}: {e}", manifest.display()))?;
@@ -267,8 +270,8 @@ fn compile(out_dir: &Path, is_msvc: bool) {
     if is_msvc {
         // The Windows SDK's `min`/`max` macros break tvgMath.h (C2059); upstream's meson passes the same define.
         build.define("NOMINMAX", None);
-        // The loaders use exceptions: /EHsc. cc-rs picks /MT from `+crt-static`, as .cargo/config.toml demands.
-        build.flag("/EHsc");
+        // Allow an exhausted VM to unwind through Jerry's C API. cc-rs picks /MT from `+crt-static`, as .cargo/config.toml demands.
+        build.flag("/EHs");
         // `pragma GCC`/`#warning` noise from ThorVG's bundled JerryScript.
         build.flag("/wd4068");
         // The prebuilt comes from a runner's MSVC; its vectorized STL algorithms (`__std_min_element_f_`
@@ -276,7 +279,11 @@ fn compile(out_dir: &Path, is_msvc: bool) {
         build.define("_USE_STD_VECTOR_ALGORITHMS", "0");
     } else {
         for flag in [
-            "-fno-exceptions",
+            if cfg!(feature = "expressions") {
+                "-fexceptions"
+            } else {
+                "-fno-exceptions"
+            },
             "-fno-rtti",
             "-fno-stack-protector",
             "-fno-math-errno",
@@ -325,6 +332,8 @@ fn prepare_sources(src: &Path, out: &Path, files: &mut [PathBuf]) {
         }
     }
     if cfg!(feature = "expressions") {
+        println!("cargo:rerun-if-changed=src/checks.h");
+        fs::copy("src/checks.h", out.join("checks.h")).unwrap();
         println!("cargo:rerun-if-changed=src/budget.h");
         fs::copy("src/budget.h", out.join("budget.h")).unwrap();
     }
@@ -336,6 +345,20 @@ fn prepare_sources(src: &Path, out: &Path, files: &mut [PathBuf]) {
                     | "tvgPicture.cpp"
                     | "tvgText.cpp"
                     | "tvgJpgd.cpp"
+                    | "js-parser.cpp"
+                    | "vm.cpp"
+                    | "ecma-objects.cpp"
+                    | "ecma-builtins.cpp"
+                    | "ecma-function-object.cpp"
+                    | "ecma-builtin-array-prototype.cpp"
+                    | "ecma-builtin-helpers-sort.cpp"
+                    | "ecma-builtin-helpers.cpp"
+                    | "ecma-builtin-string-prototype.cpp"
+                    | "ecma-helpers-string.cpp"
+                    | "ecma-arraybuffer-object.cpp"
+                    | "ecma-typedarray-object.cpp"
+                    | "jmem-heap.cpp"
+                    | "jrt-fatals.cpp"
                     | "tvgLoaderMgr.cpp"
             )
         {
@@ -347,12 +370,148 @@ fn prepare_sources(src: &Path, out: &Path, files: &mut [PathBuf]) {
 fn overlay(path: &Path, out: &Path) -> PathBuf {
     let name = path.file_name().unwrap().to_str().unwrap();
     let mut code = fs::read_to_string(path).unwrap().replace("\r\n", "\n");
+    if path
+        .components()
+        .any(|part| part.as_os_str() == "jerry-core")
+    {
+        code.insert_str(0, "#include \"checks.h\"\n");
+    }
     let mut replace = |from: &str, to: &str| {
         assert!(code.contains(from), "{name}: missing {from}");
         code = code.replace(from, to);
     };
     // Disabling FILE_IO leaves the path overloads and the JPEG file stream in the archive.
     match name {
+        "js-parser.cpp" => replace(
+            "  JERRY_ASSERT (status_flags & PARSER_IS_FUNCTION);",
+            "  if (ECMA_IS_VALUE_ERROR(sk_check_stack(&context_p, 0))) sk_abandon_context();\n  JERRY_ASSERT (status_flags & PARSER_IS_FUNCTION);",
+        ),
+        "vm.cpp" => {
+            // Share Jerry's stop counter and abort path between back edges and function calls.
+            replace(
+                "  JERRY_VLA (ecma_value_t, stack, frame_size + (sizeof (vm_frame_ctx_t) / sizeof (ecma_value_t)));",
+                "  if (ECMA_IS_VALUE_ERROR(sk_check_stack(&frame_size, frame_size * sizeof(ecma_value_t) + sizeof(vm_frame_ctx_t)))) return ECMA_VALUE_ERROR;\n  JERRY_VLA (ecma_value_t, stack, frame_size + (sizeof (vm_frame_ctx_t) / sizeof (ecma_value_t)));",
+            );
+            let (_, halt) = code.split_once("#if JERRY_VM_HALT\n").unwrap();
+            let (halt, _) = halt.split_once("#endif /* JERRY_VM_HALT */").unwrap();
+            let check = halt
+                .replace(
+                    "result = JERRY_CONTEXT",
+                    "ecma_value_t result = JERRY_CONTEXT",
+                )
+                .replace(
+                    "result = ECMA_VALUE_ERROR;\n              goto error;",
+                    "return ECMA_VALUE_ERROR;",
+                );
+            assert!(!check.contains("goto error"));
+            let entry = code.find("\nvm_run (").unwrap();
+            let body = entry + code[entry..].find("\n{\n").unwrap() + 3;
+            code.insert_str(
+                body,
+                &format!("  JERRY_DEFINE_CURRENT_CONTEXT ();\n{check}"),
+            );
+        }
+        "ecma-objects.cpp" => {
+            // Charge the two linear membership scans before acquiring the descriptor.
+            replace(
+                "ecma_value_t get_desc = ecma_op_object_get_own_property_descriptor (obj_p, name_p, &prop_desc);",
+                "ecma_value_t get_desc = sk_search_expired(visited_names_p->item_count + return_names_p->item_count) ? sk_check_work() : ecma_op_object_get_own_property_descriptor (obj_p, name_p, &prop_desc);",
+            );
+            replace(
+                "*length_p = (ecma_length_t) ecma_array_get_length (object_p);\n    return ECMA_VALUE_EMPTY;",
+                "*length_p = (ecma_length_t) ecma_array_get_length (object_p);\n    return sk_check_array(*length_p, ecma_op_object_is_fast_array(object_p));",
+            );
+            replace(
+                "return len_number;\n} /* ecma_op_object_get_length */",
+                "return ECMA_IS_VALUE_ERROR (len_number) ? len_number : sk_check_array(*length_p, false);\n} /* ecma_op_object_get_length */",
+            );
+        }
+        "ecma-function-object.cpp" => replace(
+            "\n  ecma_native_function_t *native_function_p = (ecma_native_function_t *) func_obj_p;",
+            "\n  if (ECMA_IS_VALUE_ERROR(sk_native_checkpoint(&func_obj_p))) return ECMA_VALUE_ERROR;\n  ecma_native_function_t *native_function_p = (ecma_native_function_t *) func_obj_p;",
+        ),
+        "ecma-builtin-array-prototype.cpp" => replace(
+            "  ECMA_CHECK_STACK_USAGE ();",
+            "  if (ECMA_IS_VALUE_ERROR(sk_native_checkpoint(&target))) return ECMA_VALUE_ERROR;\n  ECMA_CHECK_STACK_USAGE ();",
+        ),
+        "ecma-builtin-helpers-sort.cpp" => replace(
+            "      compare_value = sort_cb (",
+            "      if (ECMA_IS_VALUE_ERROR(sk_native_checkpoint(&k))) return ECMA_VALUE_ERROR;\n      compare_value = sort_cb (",
+        ),
+        "ecma-builtins.cpp" => {
+            replace(
+                "#include \"ecma-builtins.h\"",
+                "#include \"ecma-builtins.h\"\n#include \"ecma-typedarray-object.h\"",
+            );
+            replace(
+                "  ecma_value_t padded_arguments_list_p[3] =",
+                r#"  if (ECMA_IS_VALUE_ERROR(sk_native_checkpoint(&func_obj_p))) return ECMA_VALUE_ERROR;
+  auto large = [](ecma_value_t value) {
+    if (ecma_is_value_string(value)) return ecma_string_get_size(ecma_get_string_from_value(value)) >= 1024;
+    return ecma_is_value_object(value) && ecma_is_typedarray(value)
+           && ecma_typedarray_get_length(ecma_get_object_from_value(value)) >= 1024;
+  };
+  auto id = func_obj_p->u.built_in.id;
+  if (id == ECMA_BUILTIN_ID_STRING_PROTOTYPE || id == ECMA_BUILTIN_ID_STRING
+      || id == ECMA_BUILTIN_ID_TYPEDARRAY_PROTOTYPE || id == ECMA_BUILTIN_ID_TYPEDARRAY) {
+    bool sample = large(this_arg_value);
+    for (uint32_t i = 0; !sample && i < arguments_list_len; ++i) sample = large(arguments_list_p[i]);
+    if (sample && ECMA_IS_VALUE_ERROR(sk_check_work())) return ECMA_VALUE_ERROR;
+  }
+
+  ecma_value_t padded_arguments_list_p[3] ="#,
+            );
+        }
+        "ecma-builtin-helpers.cpp" => {
+            for ptr in ["current_p", "str_current_p"] {
+                let compare = format!("if (memcmp ({ptr}, search_str_utf8_p, search_str_size) == 0)");
+                replace(&compare, &format!("if (sk_search_expired(search_str_size)) break;\n    {compare}"));
+            }
+        }
+        "ecma-builtin-string-prototype.cpp" => {
+            replace(
+                "  JMEM_DEFINE_LOCAL_ARRAY (str_buffer, total_size, lit_utf8_byte_t);",
+                "  if (total_size > skHeapLimit) return sk_reject_allocation();\n  JMEM_DEFINE_LOCAL_ARRAY (str_buffer, total_size, lit_utf8_byte_t);",
+            );
+            for (head, size) in [
+                ("while (current_p < compare_end_p)\n  {", "separator_size"),
+                ("while (curr_p <= loop_end_p)\n    {", "search_size"),
+            ] {
+                replace(head, &format!(r#"{head}
+      if (sk_search_expired({size})) break;"#));
+            }
+        }
+        "ecma-helpers-string.cpp" => {
+            replace(
+                "  const lit_utf8_size_t initial_size = data_size + ECMA_ASCII_STRING_HEADER_SIZE;",
+                "  if (data_size > skHeapLimit - ECMA_ASCII_STRING_HEADER_SIZE) sk_abandon_context();\n  const lit_utf8_size_t initial_size = data_size + ECMA_ASCII_STRING_HEADER_SIZE;",
+            );
+            replace(
+                "  const lit_utf8_size_t new_size = header_p->current_size + required_size;",
+                "  if (header_p->current_size > skHeapLimit || required_size > skHeapLimit - header_p->current_size) sk_abandon_context();\n  const lit_utf8_size_t new_size = header_p->current_size + required_size;",
+            );
+        }
+        "ecma-arraybuffer-object.cpp" => replace(
+            "  ecma_object_t *array_buffer = ecma_arraybuffer_new_object (length_uint32);",
+            "  if (length_uint32 > skHeapLimit) { ecma_deref_object(proto_p); return sk_reject_allocation(); }\n  ecma_object_t *array_buffer = ecma_arraybuffer_new_object (length_uint32);",
+        ),
+        "ecma-typedarray-object.cpp" => replace(
+            "  if (byte_length > UINT32_MAX - sizeof (ecma_extended_object_t) - JMEM_ALIGNMENT + 1)",
+            "  if (byte_length > skHeapLimit) return sk_reject_allocation();\n  if (byte_length > UINT32_MAX - sizeof (ecma_extended_object_t) - JMEM_ALIGNMENT + 1)",
+        ),
+        "jmem-heap.cpp" => {
+            for size in ["size", "required_size"] {
+                let pressure = format!("  if (JERRY_CONTEXT (jmem_heap_allocated_size) + {size} >= JERRY_CONTEXT (jmem_heap_limit))");
+                replace(&pressure, &format!(r#"  if (JERRY_UNLIKELY(JERRY_CONTEXT (jmem_heap_allocated_size) + {size} > skHeapLimit)) {{
+    sk_heap_pressure({size});
+  }}
+{pressure}"#));
+            }
+        }
+        "jrt-fatals.cpp" => replace(
+            "  while (true)\n  {\n  }",
+            "  (void)code;\n  sk_abandon_context();",
+        ),
         "tvgCapi.cpp" => {
             remove_function(&mut code, "TVG_API Tvg_Result tvg_picture_load(");
             remove_function(&mut code, "TVG_API Tvg_Result tvg_font_load(");
@@ -391,9 +550,13 @@ fn overlay(path: &Path, out: &Path) -> PathBuf {
             );
         }
         "tvgLottieExpressions.h" if cfg!(feature = "expressions") => {
+            replace("(*colorStop)(frameNo, fill, this);", "(*colorStop)(frameNo, fill, nullptr);");
+            replace("        auto bm_rt = evaluate(frameNo, exp);", "        try {\n        auto bm_rt = evaluate(frameNo, exp);");
+            replace("        jerry_value_free(bm_rt);\n        return true;", "        jerry_value_free(bm_rt);\n        return true;\n        } catch (SkAbandonedContext&) { return false; }");
             replace(
                 "struct LottieExpressions\n{\n    static LottieExpressions* instance();",
-                r#"extern "C" bool sk_thorvg_take_timeout();
+                r#"struct SkAbandonedContext {};
+extern "C" bool sk_thorvg_take_timeout();
 struct LottieExpressions
 {
     friend bool sk_thorvg_take_timeout();
@@ -405,6 +568,13 @@ struct LottieExpressions
                 "static Key _lockKey;",
                 "static Key _lockKey;\n#include \"budget.h\"",
             );
+            // A fatal VM error abandons the arena without calling native finalizers.
+            replace("tvg::malloc<ExpContent>(sizeof(ExpContent))", "static_cast<ExpContent*>(jmem_heap_alloc_block(sizeof(ExpContent)))");
+            replace("tvg::free(native_p);", "jmem_heap_free_block(native_p, sizeof(ExpContent));");
+            replace(
+                "tvg::free(static_cast<ExpContent*>(jerry_object_get_native_ptr(context.comp, &freeCb)));",
+                "if (auto prev = jerry_object_get_native_ptr(context.comp, &freeCb)) contentFree(prev, nullptr);",
+            );
             replace("jerry_object_set_sz(", "writeProperty(");
             replace("jerry_object_get_sz(", "readProperty(");
             replace("jerry_object_set_index(", "writeIndex(");
@@ -412,10 +582,28 @@ struct LottieExpressions
             // The native wiggle functions can loop without hitting a VM back edge.
             replace("o < octaves;", "o < octaves && !expired();");
             replace("i < repeat;", "i < repeat && !expired();");
-            replace("if (exp->disabled)", "if (exp->disabled || timedOut)");
+            for (var, allocation) in [
+                ("name", "_name(args)"), ("name", "_name(args[0])"),
+                ("a", "_name(args[0])"), ("b", "_name(args[1])"), ("ret", "tvg::concat(a, b)"),
+            ] {
+                let line = format!("auto {var} = {allocation};");
+                replace(&line, &format!("{line} NameGuard guard_{var}{{{var}}};"));
+            }
+            for var in ["name", "a", "b", "ret"] {
+                replace(&format!("tvg::free({var});"), "");
+            }
+            replace("if (exp->disabled)", "Evaluation evaluation(exp);\n    if (exp->disabled || timedOut)");
             replace(
-                "auto& context = this->context();",
-                "auto& context = this->context();\n    beginEvaluation();",
+                "void LottieExpressions::update(float curTime)\n{",
+                "void LottieExpressions::update(float curTime) try {\n    if (timedOut) return;",
+            );
+            replace(
+                "    //time, #current time in seconds",
+                "    beginFrame(&curTime);",
+            );
+            replace(
+                "    jerry_value_free(time);\n}",
+                "    jerry_value_free(time);\n} catch (SkAbandonedContext&) {}",
             );
             replace(
                 "jerry_init(JERRY_INIT_EMPTY);",

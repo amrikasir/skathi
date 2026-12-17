@@ -179,6 +179,14 @@ export function workloadCpu({ exe, info: { cpu }, unverified }: ResolvedHost, pl
 
 export class HostError extends Error {}
 
+export function requireHostArch(platform: Platform, arch: string): void {
+  if (platform === "macos" && arch === "x64") {
+    throw new HostError(
+      "Skathi publishes macOS hosts for Apple silicon only. Run the arm64 CLI on an Apple silicon Mac.",
+    );
+  }
+}
+
 /** True when `exe` already carries an app (asking it for host info would launch it): a stamped resource on Windows, `Contents/Resources/app.skpk` on macOS, an appended payload on Linux. */
 export function isStamped(exe: string): boolean {
   const bundled = bundlePayloadPath(exe);

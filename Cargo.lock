@@ -6589,10 +6589,12 @@ dependencies = [
  "flate2",
  "image",
  "rasterlottie",
+ "rustix",
  "serde_json",
  "sk-thorvg-sys",
  "skathi-gpui",
  "skathi-gpui-platform",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
