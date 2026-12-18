@@ -17,7 +17,7 @@ pub fn generated(name: &str) -> PathBuf {
 pub fn shader_set(name: &str) -> anyhow::Result<crate::RenderShaderSet> {
     use anyhow::Context;
     let data = std::fs::read(generated(&format!("{name}.skrs"))).with_context(|| {
-        format!("run bun run renderer-shaders --target {name} before the renderer comparison")
+        format!("run bun run renderer-shaders --target {name} before the renderer tests")
     })?;
     crate::RenderShaderSet::parse(data)
 }
@@ -126,6 +126,123 @@ impl Case {
         !matches!(self, Self::Solid | Self::Corners)
     }
 
+    pub fn check(self, label: &str, rgba: &[u8], width: u32) -> anyhow::Result<()> {
+        let result = self.check_pixels(label, rgba, width);
+        if result.is_err() && std::env::var_os("SK_RENDER_FIXTURE_DIR").is_some() {
+            let name = self.label();
+            let path = generated(&format!("{name}.candidate.rgba"));
+            if let Err(error) = std::fs::write(&path, rgba) {
+                eprintln!("{label}: could not save {}: {error}", path.display());
+            }
+        }
+        result
+    }
+
+    fn check_pixels(self, label: &str, rgba: &[u8], width: u32) -> anyhow::Result<()> {
+        let size = frame();
+        anyhow::ensure!(
+            width == size.width.0 as u32
+                && rgba.len() == (width * size.height.0 as u32 * 4) as usize,
+            "{label}: expected a full fixture frame"
+        );
+        let pixel = |x: u32, y: u32| {
+            let offset = ((y * width + x) * 4) as usize;
+            &rgba[offset..offset + 4]
+        };
+        let probe = |x, y, expected: [u8; 3]| {
+            let value = pixel(x, y);
+            anyhow::ensure!(
+                value[..3]
+                    .iter()
+                    .zip(expected)
+                    .all(|(&c, e)| c.abs_diff(e) <= 1),
+                "{label}: ({x}, {y}) expected RGB {expected:?}, got {value:?}"
+            );
+            Ok(())
+        };
+        match self {
+            Self::Solid => {
+                for (offset, value) in rgba.chunks_exact(4).enumerate() {
+                    let (x, y) = (offset as u32 % width, offset as u32 / width);
+                    let index = y / 12 * 100 + x / 16;
+                    let [_, r, g, b] = (index * 197_531).to_be_bytes();
+                    anyhow::ensure!(
+                        value == [r, g, b, 255],
+                        "{label}: ({x}, {y}) expected [{r}, {g}, {b}, 255], got {value:?}"
+                    );
+                }
+                Ok(())
+            }
+            Self::Corners => {
+                for (x, y, expected, what) in crate::corner_shape_fixture::expectations() {
+                    let value = pixel(x, y);
+                    anyhow::ensure!(
+                        value == expected,
+                        "{label}: {what} at ({x}, {y}): {value:?}"
+                    );
+                }
+                scene::check_corner_gradients(label, width, rgba)
+            }
+            Self::Quads => {
+                for i in (0..10_000).step_by(7) {
+                    probe(i % 100 * 16 + 8, i / 100 * 12 + 6, [69, 122, 207])?;
+                }
+                // Quad 8 is rgba(0xe26fb070) without a border, premultiplied over the clear frame.
+                probe(8 * 16 + 8, 6, [99, 49, 77])?;
+                // Quad 12 draws 1px slash stripes without a border: every pixel is the stripe
+                // colour at some coverage, and stripes alternate with clear gaps.
+                let color = [0x40, 0x98, 0x57];
+                let (mut peak, mut clear) = (0f32, false);
+                for y in 3..9 {
+                    for x in 12 * 16 + 4..12 * 16 + 12 {
+                        let value = pixel(x, y);
+                        let coverage = value[1] as f32 / color[1] as f32;
+                        anyhow::ensure!(
+                            value[..3]
+                                .iter()
+                                .zip(color)
+                                .all(|(&c, e)| (c as f32 - e as f32 * coverage).abs() <= 2.),
+                            "{label}: ({x}, {y}) is not {color:?} at any coverage: {value:?}"
+                        );
+                        peak = peak.max(coverage);
+                        clear |= value[..3] == [0; 3];
+                    }
+                }
+                anyhow::ensure!(
+                    peak > 0.75 && clear,
+                    "{label}: slash stripes peak at {peak} coverage, clear gap {clear}"
+                );
+                // Quad 20 draws a 3px checkerboard from its top left corner without a border.
+                for y in 3..9 {
+                    for x in 20 * 16 + 4..20 * 16 + 12 {
+                        let (dx, dy) = (x - 20 * 16 - 1, y - 1);
+                        let on = (dx / 3 + dy / 3) % 2 == 1;
+                        probe(x, y, if on { [0xa6, 0xc2, 0x80] } else { [0; 3] })?;
+                    }
+                }
+                Ok(())
+            }
+            Self::Shadows => {
+                probe(40, 30, [0; 3])?;
+                probe(120, 30, [0; 3])?;
+                probe(200, 30, [79, 144, 204])
+            }
+            Self::Underlines => {
+                probe(840, 12, [247, 136, 70])?;
+                probe(840, 8, [0; 3])
+            }
+            // Sprite 6 samples the 12x12 atlas tile at pixel centres without a transform.
+            Self::Monochrome => {
+                probe(197, 8, [66, 100, 152])?;
+                probe(201, 8, [0; 3])
+            }
+            Self::Polychrome => {
+                probe(206, 4, [55, 20, 200])?;
+                probe(197, 4, [0; 3])
+            }
+        }
+    }
+
     fn within_tolerance(self, max_delta: u8, over_one: usize, pixels: usize) -> bool {
         match self {
             Self::Solid => max_delta == 0,
@@ -176,9 +293,6 @@ impl Case {
             &reference[i * 4..][..4],
             &candidate[i * 4..][..4]
         );
-        if matches!(self, Self::Corners) {
-            scene::check_corner_gradients(label, width, reference, candidate)?;
-        }
         Ok(())
     }
 }
