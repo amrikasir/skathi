@@ -1,6 +1,8 @@
 mod backdrop;
 mod edr;
 mod presented;
+#[cfg(all(test, target_os = "macos"))]
+mod reference;
 mod shader_bindings;
 mod vn_effect;
 mod vn_layer;
@@ -34,10 +36,10 @@ use objc2_metal::MTLCopyAllDevices;
 use objc2_metal::{
     MTLBlendFactor, MTLBlendOperation, MTLBuffer, MTLClearColor, MTLColorWriteMask,
     MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLCreateSystemDefaultDevice, MTLDevice,
-    MTLDrawable, MTLGPUFamily, MTLLibrary, MTLLoadAction, MTLPixelFormat, MTLPrimitiveType,
-    MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLRenderPipelineDescriptor,
-    MTLRenderPipelineState, MTLResourceOptions, MTLStorageMode, MTLStoreAction, MTLTexture,
-    MTLTextureDescriptor, MTLTextureUsage, MTLViewport,
+    MTLDrawable, MTLFunction, MTLFunctionType, MTLGPUFamily, MTLLibrary, MTLLoadAction,
+    MTLPixelFormat, MTLPrimitiveType, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
+    MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLResourceOptions, MTLStorageMode,
+    MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureUsage, MTLViewport,
 };
 // vue-native: ungated, `render_to_image` reads back offscreen.
 use objc2_metal::{MTLBlitCommandEncoder, MTLOrigin, MTLRegion, MTLSize};
@@ -50,10 +52,6 @@ use std::sync::{
 };
 use std::{cell::Cell, mem, mem::MaybeUninit, ops::Range, ptr, slice, sync::Arc};
 
-#[cfg(not(feature = "runtime_shaders"))]
-const SHADERS_METALLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders.metallib"));
-#[cfg(feature = "runtime_shaders")]
-const SHADERS_SOURCE_FILE: &str = include_str!(concat!(env!("OUT_DIR"), "/stitched_shaders.metal"));
 /// Metal requires the offset a buffer is bound at to be 256-byte aligned.
 const INSTANCE_BUFFER_ALIGNMENT: usize = 256;
 const MAX_INSTANCE_BUFFER_SIZE: usize = 256 * 1024 * 1024;
@@ -525,7 +523,7 @@ impl MetalRenderer {
         }
         .context("allocating unit vertex buffer")?;
 
-        let shaders = MetalShaders::current(&device)?;
+        let shaders = MetalShaders::current();
         let FramePipelines {
             path_tiles_pipeline_state,
             shadows_pipeline_state,
@@ -1215,14 +1213,21 @@ impl MetalRenderer {
             ),
         }
         if self.shaders.changed() {
-            let shaders = MetalShaders::current(&self.device)?;
-            let pipelines = FramePipelines::new(&self.device, &shaders, self.target_format)?;
-            self.swap_pipelines(pipelines);
-            self.spare_pipelines = None;
-            self.light_limit_pipeline = None;
-            self.backdrop = backdrop::BackdropState::default();
-            self.vn_layers.reset_pipelines();
-            self.shaders = shaders;
+            let shaders = MetalShaders::current();
+            match shaders.prepare_reload(&self.device, self.target_format) {
+                Ok(pipelines) => {
+                    self.swap_pipelines(pipelines);
+                    self.spare_pipelines = None;
+                    self.light_limit_pipeline = None;
+                    self.backdrop = backdrop::BackdropState::default();
+                    self.vn_layers.reset_pipelines();
+                    self.shaders = shaders;
+                }
+                Err(error) => {
+                    self.shaders.0.skip_rejected(&shaders.0);
+                    log::error!("Metal shader reload failed, keeping the previous set: {error:#}");
+                }
+            }
         }
         self.frame_effects.clear();
         let mut writer = InstanceBufferWriter::new(
@@ -2364,35 +2369,55 @@ struct FramePipelines {
 type Library = Retained<ProtocolObject<dyn MTLLibrary>>;
 
 #[derive(Clone)]
-enum MetalShaders {
-    Builtin(Library),
-    Installed(gpui::RenderShaders),
-}
+struct MetalShaders(gpui::RenderShaders);
 
 impl MetalShaders {
-    fn current(device: &ProtocolObject<dyn MTLDevice>) -> Result<Self> {
-        let shaders = gpui::RenderShaders::current();
-        if shaders.set().is_some() {
-            Ok(Self::Installed(shaders))
-        } else {
-            Self::builtin_library(device).map(Self::Builtin)
-        }
+    fn current() -> Self {
+        Self(gpui::RenderShaders::for_metal())
     }
 
     fn changed(&self) -> bool {
-        matches!(self, Self::Installed(shaders) if shaders.changed())
+        self.0.changed()
+    }
+
+    fn prepare_reload(
+        &self,
+        device: &ProtocolObject<dyn MTLDevice>,
+        format: MTLPixelFormat,
+    ) -> Result<FramePipelines> {
+        use std::collections::{HashMap, hash_map::Entry};
+
+        // The frame pipelines alone never open the lazy HDR, backdrop and layer libraries.
+        let variant = gpui::RenderShaderVariant::native();
+        let set = self.0.set().context("missing Metal renderer shader set")?;
+        let mut libraries = HashMap::new();
+        for &entry in variant.required() {
+            let bytes = set
+                .module(variant, entry)
+                .with_context(|| format!("missing Metal entry {entry}"))?;
+            let library = match libraries.entry(bytes.as_ptr()) {
+                Entry::Occupied(slot) => slot.into_mut(),
+                Entry::Vacant(slot) => slot.insert(Self::installed_library(device, set, entry)?),
+            };
+            let function = library
+                .newFunctionWithName(&NSString::from_str(entry))
+                .with_context(|| format!("missing Metal function {entry}"))?;
+            let stage = if entry.ends_with("_vertex") {
+                MTLFunctionType::Vertex
+            } else {
+                MTLFunctionType::Fragment
+            };
+            anyhow::ensure!(
+                function.functionType() == stage,
+                "wrong Metal stage for {entry}"
+            );
+        }
+        FramePipelines::new(device, self, format)
     }
 
     fn library(&self, device: &ProtocolObject<dyn MTLDevice>, entry: &str) -> Result<Library> {
-        match self {
-            Self::Builtin(library) => Ok(library.clone()),
-            Self::Installed(shaders) => {
-                let set = shaders
-                    .set()
-                    .context("missing installed renderer shader set")?;
-                Self::installed_library(device, set, entry)
-            }
-        }
+        let set = self.0.set().context("missing Metal renderer shader set")?;
+        Self::installed_library(device, set, entry)
     }
 
     fn installed_library(
@@ -2400,37 +2425,13 @@ impl MetalShaders {
         set: &gpui::RenderShaderSet,
         entry: &str,
     ) -> Result<Library> {
-        use gpui::RenderShaderVariant;
-        let variant = if cfg!(target_os = "macos") {
-            RenderShaderVariant::Macos
-        } else if cfg!(target_env = "sim") {
-            RenderShaderVariant::Simulator
-        } else {
-            RenderShaderVariant::Ios
-        };
+        let variant = gpui::RenderShaderVariant::native();
         let bytes = set.module(variant, entry).with_context(|| {
             format!("missing {variant:?} Metal entry {entry}, install a shader set built for this device")
         })?;
         device
             .newLibraryWithData_error(&dispatch2::DispatchData::from_bytes(bytes))
             .with_context(|| format!("loading renderer metallib for {entry}"))
-    }
-
-    fn builtin_library(device: &ProtocolObject<dyn MTLDevice>) -> Result<Library> {
-        #[cfg(feature = "runtime_shaders")]
-        let library = device
-            .newLibraryWithSource_options_error(
-                &NSString::from_str(SHADERS_SOURCE_FILE),
-                Some(&objc2_metal::MTLCompileOptions::new()),
-            )
-            .context("building Metal library")?;
-        #[cfg(not(feature = "runtime_shaders"))]
-        let library = device
-            .newLibraryWithData_error(&dispatch2::DispatchData::from_static_bytes(
-                SHADERS_METALLIB,
-            ))
-            .context("loading Metal library")?;
-        Ok(library)
     }
 }
 
@@ -2951,6 +2952,7 @@ mod tests {
         CVPixelBufferUnlockBaseAddress, kCVPixelBufferIOSurfacePropertiesKey,
     };
 
+    #[cfg(target_os = "macos")]
     #[test]
     #[ignore = "requires a Metal adapter and the renderer shader artifacts"]
     fn metal_slang_quads() -> Result<()> {
@@ -2965,10 +2967,7 @@ mod tests {
             Err(error) => return Err(error),
         };
         let mut renderer = MetalRenderer::new_internal(device, None, true, Default::default())?;
-        let builtin = match &renderer.shaders {
-            MetalShaders::Builtin(library) => library.clone(),
-            MetalShaders::Installed(_) => MetalShaders::builtin_library(&renderer.device)?,
-        };
+        let builtin = reference::library(&renderer.device)?;
         let mut mismatches = Vec::new();
         for (case, scene) in cases(renderer.sprite_atlas.as_ref())? {
             let primitive = case.primitive();

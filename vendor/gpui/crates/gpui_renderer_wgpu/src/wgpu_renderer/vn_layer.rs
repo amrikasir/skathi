@@ -8,7 +8,7 @@ use super::backdrop::{
     effects_advisory, pipeline_layout, render_pipeline,
 };
 use super::shader_bindings as slot;
-use super::{GroupDraw, InstanceBinding, VN_LAYER_SHADERS, WgpuRendererCore, continue_pass};
+use super::{GroupDraw, InstanceBinding, WgpuRendererCore, continue_pass};
 use anyhow::Result;
 use gpui::{Scene, VN_PRERENDER_SETS, VnLayer, VnTextBackground, vn_layer_flags};
 use std::{collections::HashMap, mem::size_of};
@@ -34,8 +34,7 @@ const _: () = {
 
 #[derive(Default)]
 pub(super) struct VnLayerState {
-    pipeline: PipelineState,
-    plus_lighter_pipeline: PipelineState,
+    pipelines: [PipelineState; 2],
     /// One per nesting depth.
     targets: Vec<TargetTexture>,
     depth_used: usize,
@@ -66,9 +65,8 @@ enum PipelineState {
 }
 
 impl VnLayerState {
-    pub(super) fn invalidate_pipelines(&mut self) {
-        self.pipeline = PipelineState::Unbuilt;
-        self.plus_lighter_pipeline = PipelineState::Unbuilt;
+    pub(super) fn set_pipelines(&mut self, pipelines: [wgpu::RenderPipeline; 2]) {
+        self.pipelines = pipelines.map(PipelineState::Ready);
     }
 
     pub(super) fn invalidate_targets(&mut self) {
@@ -94,7 +92,7 @@ impl VnLayerState {
 
 impl WgpuRendererCore {
     /// The frame's layers, then their clip segments and text backgrounds, as
-    /// `shaders_vn_layer.wgsl` reads them. `None` when the frame has no layer
+    /// the layer shader reads them. `None` when the frame has no layer
     /// or the transport cannot carry them; every group then draws inline.
     pub(super) fn write_vn_layers(
         &mut self,
@@ -363,55 +361,56 @@ impl WgpuRendererCore {
         Ok(())
     }
 
-    /// The composite pipeline: source-over, or `plus-lighter`
-    /// ([`vn_layer_flags::PLUS_LIGHTER`]).
+    pub(super) fn create_vn_layer_pipeline(
+        &self,
+        shaders: &gpui::RenderShaders,
+        plus_lighter: bool,
+    ) -> wgpu::RenderPipeline {
+        let device = &self.resources.device;
+        let layouts = &self.resources.bind_group_layouts;
+        let layout = pipeline_layout(
+            device,
+            "vn_layer_layout",
+            &[
+                &layouts.globals,
+                &layouts.instances,
+                &layouts.texture,
+                &layouts.texture,
+            ],
+        );
+        let blend = if plus_lighter {
+            let add = wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            };
+            wgpu::BlendState {
+                color: add,
+                alpha: add,
+            }
+        } else {
+            wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING
+        };
+        let mut modules = ShaderModules::new(device, shaders);
+        render_pipeline(
+            device,
+            "vn_layer",
+            &layout,
+            &modules.stage("vn_layer_vertex"),
+            &modules.stage("vn_layer_fragment"),
+            self.target_format,
+            Some(blend),
+        )
+    }
+
     fn vn_layer_pipeline(&mut self, flags: u32) -> Option<wgpu::RenderPipeline> {
         let plus_lighter = flags & vn_layer_flags::PLUS_LIGHTER != 0;
-        let format = self.target_format;
-        let device = self.resources.device.clone();
-        let layouts = &self.resources.bind_group_layouts;
-        let state = &mut self.resources.vn_layers;
-        let slot = if plus_lighter {
-            &mut state.plus_lighter_pipeline
-        } else {
-            &mut state.pipeline
-        };
-        if let PipelineState::Unbuilt = slot {
-            let layout = pipeline_layout(
-                &device,
-                "vn_layer_layout",
-                &[
-                    &layouts.globals,
-                    &layouts.instances,
-                    &layouts.texture,
-                    &layouts.texture,
-                ],
-            );
-            let blend = if plus_lighter {
-                let add = wgpu::BlendComponent {
-                    src_factor: wgpu::BlendFactor::One,
-                    dst_factor: wgpu::BlendFactor::One,
-                    operation: wgpu::BlendOperation::Add,
-                };
-                wgpu::BlendState {
-                    color: add,
-                    alpha: add,
-                }
-            } else {
-                wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING
-            };
-            *slot = match capture_validation(&device, || {
-                let mut modules = ShaderModules::new(&device, &self.shaders, false);
-                render_pipeline(
-                    &device,
-                    "vn_layer",
-                    &layout,
-                    &modules.stage("vn_layer_vertex", "vs_vn_layer", VN_LAYER_SHADERS),
-                    &modules.stage("vn_layer_fragment", "fs_vn_layer", VN_LAYER_SHADERS),
-                    format,
-                    Some(blend),
-                )
-            }) {
+        let index = usize::from(plus_lighter);
+        if let PipelineState::Unbuilt = self.resources.vn_layers.pipelines[index] {
+            self.resources.vn_layers.pipelines[index] = match capture_validation(
+                &self.resources.device,
+                || self.create_vn_layer_pipeline(&self.shaders, plus_lighter),
+            ) {
                 Ok(pipeline) => PipelineState::Ready(pipeline),
                 Err(error) => {
                     effects_advisory(&format!(
@@ -422,7 +421,7 @@ impl WgpuRendererCore {
                 }
             };
         }
-        match slot {
+        match &self.resources.vn_layers.pipelines[index] {
             PipelineState::Ready(pipeline) => Some(pipeline.clone()),
             PipelineState::Unbuilt | PipelineState::Unavailable => None,
         }

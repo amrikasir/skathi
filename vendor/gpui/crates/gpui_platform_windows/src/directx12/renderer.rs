@@ -3963,7 +3963,7 @@ mod tests {
         Ok(Renderer {
             hwnd: HWND(ptr::null_mut()),
             atlas: Arc::new(Atlas::new(gpu.clone())),
-            pipelines: Arc::new(parking_lot::Mutex::new(Pipelines::new(&gpu.device)?)),
+            pipelines: Arc::new(parking_lot::Mutex::new(Pipelines::new(&gpu)?)),
             gpu,
             swap_chain: None,
             latency: None,
@@ -4919,7 +4919,7 @@ mod tests {
         let mut renderer = offscreen(width, size.height.0 as u32)?;
         let gpu = renderer.gpu_specs()?;
         eprintln!("D3D12: {} ({})", gpu.device_name, gpu.driver_info);
-        let dxil = renderer.pipelines.lock().variant() == Dxil;
+        let dxil = renderer.pipelines.lock().supports_dxil();
         if !dxil {
             eprintln!("D3D12: shader model 6.0 unavailable");
         }
@@ -4963,6 +4963,111 @@ mod tests {
                     report(&format!("D3D12 {label} {name} GPU"), times);
                 }
             }
+        }
+        Ok(())
+    }
+
+    #[::core::prelude::v1::test]
+    #[ignore = "requires a D3D12 adapter"]
+    fn native_renderer_keeps_frames_after_failed_reload() -> Result<()> {
+        // The rejected set must never become the initial set of a concurrent renderer test.
+        const CHILD: &str = "SK_D3D12_RELOAD_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "native_renderer_keeps_frames_after_failed_reload",
+                    "--ignored",
+                ])
+                .env(CHILD, "1")
+                .status()?;
+            anyhow::ensure!(status.success(), "isolated reload test failed: {status}");
+            return Ok(());
+        }
+
+        let mut renderer = offscreen(16, 16)?;
+        let bounds = mask(16., 16.);
+        let mut scene = Scene::default();
+        scene.insert_primitive(quad(bounds.bounds, rgb(0x3a6df0), bounds));
+        scene.finish();
+        let appearance = WindowBackgroundAppearance::Opaque;
+        let before = renderer.render_to_image(&scene, appearance)?;
+        assert_eq!(before.get_pixel(8, 8).0, [0x3a, 0x6d, 0xf0, 0xff]);
+        let original = renderer.pipelines.lock().shader_snapshot();
+
+        // Both shaders are valid but the HDR vertex does not export the quad's varyings.
+        let mut bytes = std::fs::read(gpui::shader_fixture::generated("d3d12.skrs"))?;
+        let length = u32::from_le_bytes(bytes[8..12].try_into()?) as usize;
+        let header = &mut bytes[12..12 + length];
+        let swapped = std::str::from_utf8(header)?
+            .replace("\"quad_vertex\"", "\"swap_vertex\"")
+            .replace("\"hdr_output_vertex\"", "\"quad_vertex\"")
+            .replace("\"swap_vertex\"", "\"hdr_output_vertex\"");
+        header.copy_from_slice(swapped.as_bytes());
+        gpui::reload_render_shaders(gpui::RenderShaderSet::parse(bytes)?)?;
+        assert!(original.changed());
+        for _ in 0..2 {
+            assert_eq!(renderer.render_to_image(&scene, appearance)?, before);
+            let current = renderer.pipelines.lock().shader_snapshot();
+            assert!(!current.changed());
+            assert!(std::ptr::eq(
+                current.set().unwrap(),
+                original.set().unwrap()
+            ));
+        }
+
+        gpui::reload_render_shaders(gpui::shader_fixture::shader_set("d3d12")?)?;
+        assert_eq!(renderer.render_to_image(&scene, appearance)?, before);
+        let current = renderer.pipelines.lock().shader_snapshot();
+        assert!(!current.changed());
+        assert!(std::ptr::eq(
+            current.set().unwrap(),
+            gpui::RenderShaders::current().set().unwrap(),
+        ));
+        Ok(())
+    }
+
+    #[::core::prelude::v1::test]
+    #[ignore = "requires a D3D12 adapter"]
+    fn native_slang_noise_matches_reference() -> Result<()> {
+        use crate::shader_resources::EffectShader;
+        use gpui::RenderShaderVariant::{Dxbc, Dxil};
+
+        let mut renderer = offscreen(80, 60)?;
+        let dxil = renderer.pipelines.lock().supports_dxil();
+        let content_mask = mask(80., 60.);
+        let mut scene = Scene::default();
+        scene.insert_primitive(quad(content_mask.bounds, rgb(0x3a6df0), content_mask));
+        scene.insert_primitive(EffectQuad {
+            effect_id: effect_id::NOISE,
+            bounds: content_mask.bounds,
+            content_mask,
+            params: EffectQuad::params_from(&[0.3, 1.5, 0., 0.]),
+            opacity: 1.,
+            scale: 1.,
+            ..Default::default()
+        });
+        scene.finish();
+
+        let mut render = |variant| {
+            renderer
+                .pipelines
+                .lock()
+                .select_test_effect(EffectShader::Noise, FORMAT, variant)?;
+            renderer.render_to_image(&scene, WindowBackgroundAppearance::Opaque)
+        };
+        let reference = render(None)?;
+        assert!(reference.pixels().any(|p| p != reference.get_pixel(0, 0)));
+        for variant in [Dxbc, Dxil] {
+            if variant == Dxil && !dxil {
+                continue;
+            }
+            let image = render(Some(variant))?;
+            gpui::shader_fixture::Case::Quads.compare(
+                &format!("D3D12 {variant:?} noise"),
+                reference.as_raw(),
+                image.as_raw(),
+                image.width(),
+            )?;
         }
         Ok(())
     }

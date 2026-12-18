@@ -19,6 +19,7 @@
 //! **A Vulkan WebGPU device keeps a pipeline cache** in `cache/shaders/pipelines` of the data
 //! folder ([`Builder::data_dir`]), one file per GPU. `SK_GPU_PIPELINE_CACHE=0` keeps none.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
@@ -59,6 +60,22 @@ pub use sk_runtime::redjs::webapi::http::tls::{
     add_certificate_pin, certificate_pins, remove_certificate_pin,
 };
 pub use sk_runtime::runtime::set_crypto_registry;
+
+/// Install a complete platform `.skrs` before calling `spawn`, `spawn_in_process` or `run_on_main_thread`.
+/// The host selects shaders at startup. A static slice such as `include_bytes!(...).as_slice()` is used in place.
+pub fn set_render_shaders(bytes: impl Into<Cow<'static, [u8]>>) -> Result<(), String> {
+    gpui::RenderShaderSet::for_host(bytes)
+        .and_then(gpui::set_render_shaders)
+        .map_err(|error| format!("{error:#}"))
+}
+
+/// Publishes a validated set for each window to try on its next frame.
+/// A window keeps drawing with its current shaders if the device rejects the replacement.
+pub fn reload_render_shaders(bytes: impl Into<Cow<'static, [u8]>>) -> Result<(), String> {
+    gpui::RenderShaderSet::for_host(bytes)
+        .and_then(gpui::reload_render_shaders)
+        .map_err(|error| format!("{error:#}"))
+}
 
 /// What `#[skathi::module]` and `#[skathi::data]` expand to; not an API.
 #[doc(hidden)]

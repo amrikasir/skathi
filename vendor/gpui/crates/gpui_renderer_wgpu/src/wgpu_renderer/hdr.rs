@@ -11,8 +11,6 @@ use gpui::HdrOutput;
 /// The surface and scene format of an HDR window.
 pub(super) const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
-const HDR_OUTPUT_SHADER: &str = include_str!("../hdr_output.wgsl");
-
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct HdrParams {
@@ -41,7 +39,7 @@ fn light_limit(live_headroom: Option<f32>, asked: f32) -> f32 {
 pub(super) struct HdrState {
     output: HdrOutput,
     layout: wgpu::BindGroupLayout,
-    pipeline: wgpu::RenderPipeline,
+    pub(super) pipeline: wgpu::RenderPipeline,
     params: wgpu::Buffer,
     scene: Option<TargetTexture>,
 }
@@ -51,30 +49,25 @@ impl HdrState {
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
         shaders: &gpui::RenderShaders,
-        texture: bool,
     ) -> Result<wgpu::RenderPipeline> {
         capture_validation(device, || {
-            let mut modules = ShaderModules::new(device, shaders, texture);
+            // The fullscreen HDR pass uses no instance data on either transport.
+            let mut modules = ShaderModules::new(device, shaders);
             render_pipeline(
                 device,
                 "hdr_output",
                 &pipeline_layout(device, "hdr_output_layout", &[layout]),
-                &modules.stage("hdr_output_vertex", "vs_hdr_output", HDR_OUTPUT_SHADER),
-                &modules.stage("hdr_output_fragment", "fs_hdr_output", HDR_OUTPUT_SHADER),
+                &modules.stage("hdr_output_vertex"),
+                &modules.stage("hdr_output_fragment"),
                 HDR_FORMAT,
                 None,
             )
         })
     }
 
-    fn new(
-        device: &wgpu::Device,
-        output: HdrOutput,
-        shaders: &gpui::RenderShaders,
-        texture: bool,
-    ) -> Result<Self> {
+    fn layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
         let fragment = wgpu::ShaderStages::FRAGMENT;
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("hdr_output_layout"),
             entries: &[
                 wgpu::BindGroupLayoutEntry {
@@ -98,8 +91,16 @@ impl HdrState {
                     count: None,
                 },
             ],
-        });
-        let pipeline = Self::pipeline(device, &layout, shaders, texture)?;
+        })
+    }
+
+    fn new(
+        device: &wgpu::Device,
+        output: HdrOutput,
+        shaders: &gpui::RenderShaders,
+    ) -> Result<Self> {
+        let layout = Self::layout(device);
+        let pipeline = Self::pipeline(device, &layout, shaders)?;
         let params = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("hdr_output_params"),
             size: size_of::<HdrParams>() as u64,
@@ -117,16 +118,20 @@ impl HdrState {
 }
 
 impl WgpuRendererCore {
-    pub(super) fn reload_hdr_pipeline(&mut self, shaders: &gpui::RenderShaders) -> Result<()> {
-        if let Some(state) = self.hdr.as_mut() {
-            state.pipeline = HdrState::pipeline(
-                &self.resources.device,
-                &state.layout,
-                shaders,
-                self.uses_texture_instance_data,
-            )?;
+    pub(super) fn replacement_hdr_pipeline(
+        &self,
+        shaders: &gpui::RenderShaders,
+    ) -> Result<Option<wgpu::RenderPipeline>> {
+        let device = &self.resources.device;
+        if let Some(state) = &self.hdr {
+            return HdrState::pipeline(device, &state.layout, shaders).map(Some);
         }
-        Ok(())
+        // A later SDR -> HDR switch must not discover a broken stage. WebGL2
+        // need not support a half-float render target.
+        if !self.uses_texture_instance_data {
+            HdrState::pipeline(device, &HdrState::layout(device), shaders)?;
+        }
+        Ok(None)
     }
 
     /// Switches the frame between the surface's own format and half float;
@@ -145,12 +150,7 @@ impl WgpuRendererCore {
             _ => {}
         }
         self.hdr = match output {
-            Some(output) => match HdrState::new(
-                &self.resources.device,
-                output,
-                &self.shaders,
-                self.uses_texture_instance_data,
-            ) {
+            Some(output) => match HdrState::new(&self.resources.device, output, &self.shaders) {
                 Ok(state) => Some(Box::new(state)),
                 Err(error) => {
                     log::error!("HDR output is unavailable: {error:#}");
