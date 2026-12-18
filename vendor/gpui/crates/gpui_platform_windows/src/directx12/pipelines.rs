@@ -1,3 +1,6 @@
+mod shader_bindings;
+
+use self::shader_bindings as slot;
 #[cfg(test)]
 use std::ffi::CString;
 use std::{
@@ -231,7 +234,68 @@ fn compile_fragment(
     Ok(bytes(&bytecode).to_vec())
 }
 
+fn module_name(module: ShaderModule) -> Option<&'static str> {
+    Some(match module {
+        ShaderModule::Quad => "quad",
+        ShaderModule::Shadow => "shadow",
+        ShaderModule::BlurDownsample => "blur_downsample",
+        ShaderModule::BlurUpsample => "blur_upsample",
+        ShaderModule::BlurRect => "blur_rect",
+        ShaderModule::Underline => "underline",
+        ShaderModule::PathTile => "path_tile",
+        ShaderModule::MonochromeSprite => "monochrome_sprite",
+        ShaderModule::SubpixelSprite => "subpixel_sprite",
+        ShaderModule::PolychromeSprite => "polychrome_sprite",
+        ShaderModule::VnLayer => "vn_layer",
+        ShaderModule::VnUnderlay => "vn_underlay",
+        ShaderModule::BackdropLinear => "backdrop_linear",
+        ShaderModule::Effect(_) => return None,
+    })
+}
+
+#[derive(Clone)]
+struct Programs {
+    shaders: gpui::RenderShaders,
+    variant: gpui::RenderShaderVariant,
+}
+
+impl Programs {
+    fn new(device: &ID3D12Device) -> Self {
+        let mut model = D3D12_FEATURE_DATA_SHADER_MODEL {
+            HighestShaderModel: D3D_SHADER_MODEL_6_0,
+        };
+        // SAFETY: the query receives the shader-model structure and its exact size.
+        let queried = unsafe {
+            device.CheckFeatureSupport(
+                D3D12_FEATURE_SHADER_MODEL,
+                std::ptr::from_mut(&mut model).cast(),
+                std::mem::size_of_val(&model) as u32,
+            )
+        };
+        let variant = if queried.is_ok() && model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_0.0 {
+            gpui::RenderShaderVariant::Dxil
+        } else {
+            gpui::RenderShaderVariant::Dxbc
+        };
+        Self {
+            shaders: gpui::RenderShaders::current(),
+            variant,
+        }
+    }
+
+    fn program(&self, name: &str) -> Option<(&[u8], &[u8])> {
+        self.shaders.set()?.stages(self.variant, name)
+    }
+
+    fn module(&self, module: ShaderModule) -> (&[u8], &[u8]) {
+        module_name(module)
+            .and_then(|name| self.program(name))
+            .unwrap_or_else(|| embedded::module(module))
+    }
+}
+
 pub(super) struct Pipelines {
+    programs: Programs,
     pub root_signature: ID3D12RootSignature,
     device: ID3D12Device,
     cache: Vec<CachedPipeline>,
@@ -268,8 +332,65 @@ const WARM_MODULES: [(ShaderModule, u32); 14] = [
 ];
 
 impl Pipelines {
+    #[cfg(test)]
+    pub(super) fn measure_primitive(
+        &mut self,
+        module: ShaderModule,
+        format: DXGI_FORMAT,
+        shaders: &gpui::RenderShaderSet,
+        variant: Option<gpui::RenderShaderVariant>,
+    ) -> Result<Vec<f64>> {
+        let (vertex, fragment) = if let Some(variant) = variant {
+            let name = module_name(module).context("expected a primitive shader")?;
+            shaders
+                .stages(variant, name)
+                .with_context(|| format!("missing {name} shaders"))?
+        } else {
+            embedded::module(module)
+        };
+        let key = PipelineKey {
+            kind: PipelineKind::Primitive(module),
+            format,
+            samples: 1,
+        };
+        let mut times = Vec::new();
+        for i in 0..21 {
+            let start = Instant::now();
+            let state = create_pipeline(
+                &self.device,
+                &self.root_signature,
+                vertex,
+                fragment,
+                format,
+                1,
+                module_blend(module),
+            )?;
+            if i > 0 {
+                times.push(start.elapsed().as_secs_f64() * 1e3);
+            }
+            self.cache.retain(|p| p.key != key);
+            self.cache.push(CachedPipeline { key, state });
+        }
+        Ok(times)
+    }
+
+    #[cfg(test)]
+    pub(super) fn variant(&self) -> gpui::RenderShaderVariant {
+        self.programs.variant
+    }
+
+    pub(super) fn refresh_shaders(&mut self) {
+        if self.programs.shaders.changed() {
+            self.programs.shaders = gpui::RenderShaders::current();
+            self.cache.clear();
+            // The previous warmup may still publish into its own queue.
+            self.warmed = Arc::default();
+        }
+    }
+
     pub fn new(device: &ID3D12Device) -> Result<Self> {
         Ok(Self {
+            programs: Programs::new(device),
             root_signature: create_root_signature(device)?,
             device: device.clone(),
             cache: Vec::new(),
@@ -302,6 +423,7 @@ impl Pipelines {
         let device = self.device.clone();
         let root = self.root_signature.clone();
         let warmed = Arc::downgrade(&self.warmed);
+        let programs = self.programs.clone();
         let spawned = std::thread::Builder::new()
             .name("dx12-pso-warmup".into())
             .spawn(move || {
@@ -315,7 +437,7 @@ impl Pipelines {
                         format,
                         samples,
                     };
-                    match create_primitive(&device, &root, module, format, samples) {
+                    match create_primitive(&device, &root, &programs, module, format, samples) {
                         Ok(state) => warmed.lock().push(CachedPipeline { key, state }),
                         Err(error) => {
                             log::warn!("D3D12 pipeline warmup stopped at {module:?}: {error:#}");
@@ -550,7 +672,7 @@ impl Pipelines {
         let bytecode_started = self.timings.then(Instant::now);
         let (vertex, fragment, blend) = match key.kind {
             PipelineKind::Primitive(module) => {
-                let (vertex, fragment) = embedded::module(module);
+                let (vertex, fragment) = self.programs.module(module);
                 (
                     Cow::Borrowed(vertex),
                     Cow::Borrowed(fragment),
@@ -568,7 +690,7 @@ impl Pipelines {
                 Blend::Premultiplied,
             ),
             PipelineKind::VnPlusLighter => {
-                let (vertex, fragment) = embedded::module(ShaderModule::VnLayer);
+                let (vertex, fragment) = self.programs.module(ShaderModule::VnLayer);
                 (
                     Cow::Borrowed(vertex),
                     Cow::Borrowed(fragment),
@@ -576,8 +698,16 @@ impl Pipelines {
                 )
             }
             PipelineKind::HdrOutput => {
-                let (vertex, fragment) = compile_hdr_output()?;
-                (Cow::Owned(vertex), Cow::Owned(fragment), Blend::Replace)
+                if let Some((vertex, fragment)) = self.programs.program("hdr_output") {
+                    (
+                        Cow::Borrowed(vertex),
+                        Cow::Borrowed(fragment),
+                        Blend::Replace,
+                    )
+                } else {
+                    let (vertex, fragment) = compile_hdr_output()?;
+                    (Cow::Owned(vertex), Cow::Owned(fragment), Blend::Replace)
+                }
             }
             PipelineKind::AppEffect(id) | PipelineKind::AppHistory(id) => {
                 let fragment = self
@@ -624,33 +754,35 @@ impl Pipelines {
     }
 }
 
-fn create_root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature> {
+fn serialize_root_signature() -> Result<ID3DBlob> {
+    // A single range covers the content and history textures.
+    const _: () = assert!(slot::SRV_HISTORY == slot::SRV_CONTENT + 1);
     let texture_ranges = [
         D3D12_DESCRIPTOR_RANGE {
             RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
             NumDescriptors: 1,
-            BaseShaderRegister: 0,
+            BaseShaderRegister: slot::SRV_TEXTURE,
             RegisterSpace: 0,
             OffsetInDescriptorsFromTableStart: 0,
         },
         D3D12_DESCRIPTOR_RANGE {
             RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
             NumDescriptors: 1,
-            BaseShaderRegister: 2,
+            BaseShaderRegister: slot::SRV_MASK,
             RegisterSpace: 0,
             OffsetInDescriptorsFromTableStart: 1,
         },
         D3D12_DESCRIPTOR_RANGE {
             RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
             NumDescriptors: 2,
-            BaseShaderRegister: 7,
+            BaseShaderRegister: slot::SRV_CONTENT,
             RegisterSpace: 0,
             OffsetInDescriptorsFromTableStart: 2,
         },
         D3D12_DESCRIPTOR_RANGE {
             RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
             NumDescriptors: 1,
-            BaseShaderRegister: 13,
+            BaseShaderRegister: slot::SRV_PAGE,
             RegisterSpace: 0,
             OffsetInDescriptorsFromTableStart: 4,
         },
@@ -659,7 +791,7 @@ fn create_root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature> {
     let effect_texture_range = D3D12_DESCRIPTOR_RANGE {
         RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
         NumDescriptors: gpui::EFFECT_TEXTURE_SLOTS as u32,
-        BaseShaderRegister: 3,
+        BaseShaderRegister: slot::SRV_EFFECT_TEXTURES,
         RegisterSpace: 0,
         OffsetInDescriptorsFromTableStart: 0,
     };
@@ -674,21 +806,21 @@ fn create_root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature> {
         ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
     };
     let parameters = [
-        descriptor(D3D12_ROOT_PARAMETER_TYPE_CBV, 0),
+        descriptor(D3D12_ROOT_PARAMETER_TYPE_CBV, slot::CONSTANT_GLOBALS),
         D3D12_ROOT_PARAMETER {
             ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
             Anonymous: D3D12_ROOT_PARAMETER_0 {
                 Constants: D3D12_ROOT_CONSTANTS {
-                    ShaderRegister: 1,
+                    ShaderRegister: slot::CONSTANT_BATCH,
                     RegisterSpace: 0,
                     Num32BitValues: 4,
                 },
             },
             ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
         },
-        descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 1),
-        descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 9),
-        descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 10),
+        descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, slot::SRV_INSTANCES),
+        descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, slot::SRV_SEGMENTS),
+        descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, slot::SRV_TEXT_BACKGROUNDS),
         D3D12_ROOT_PARAMETER {
             ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
             Anonymous: D3D12_ROOT_PARAMETER_0 {
@@ -709,9 +841,9 @@ fn create_root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature> {
             },
             ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
         },
-        descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 11),
-        descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 12),
-        descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 14),
+        descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, slot::SRV_PATH_CURVES),
+        descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, slot::SRV_PATH_PAINTS),
+        descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, slot::SRV_COLORS),
     ];
     let sampler = |register, address| D3D12_STATIC_SAMPLER_DESC {
         Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
@@ -728,9 +860,9 @@ fn create_root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature> {
         ..Default::default()
     };
     let samplers = [
-        sampler(0, D3D12_TEXTURE_ADDRESS_MODE_WRAP),
-        sampler(1, D3D12_TEXTURE_ADDRESS_MODE_CLAMP),
-        sampler(2, D3D12_TEXTURE_ADDRESS_MODE_WRAP),
+        sampler(slot::SAMPLER_ATLAS, D3D12_TEXTURE_ADDRESS_MODE_WRAP),
+        sampler(slot::SAMPLER_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP),
+        sampler(slot::SAMPLER_REPEAT, D3D12_TEXTURE_ADDRESS_MODE_WRAP),
     ];
     let description = D3D12_ROOT_SIGNATURE_DESC {
         NumParameters: parameters.len() as u32,
@@ -757,7 +889,11 @@ fn create_root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature> {
             diagnostic.as_ref().map(blob_message).unwrap_or_default()
         );
     }
-    let serialized = serialized.context("D3D12 root signature serializer returned no bytecode")?;
+    serialized.context("D3D12 root signature serializer returned no bytecode")
+}
+
+fn create_root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature> {
+    let serialized = serialize_root_signature()?;
     unsafe { device.CreateRootSignature(0, bytes(&serialized)) }
         .context("Creating GPUI D3D12 root signature")
 }
@@ -836,11 +972,12 @@ fn blend_description(blend: Blend) -> D3D12_BLEND_DESC {
 fn create_primitive(
     device: &ID3D12Device,
     root: &ID3D12RootSignature,
+    programs: &Programs,
     module: ShaderModule,
     format: DXGI_FORMAT,
     samples: u32,
 ) -> Result<ID3D12PipelineState> {
-    let (vertex, fragment) = embedded::module(module);
+    let (vertex, fragment) = programs.module(module);
     create_pipeline(
         device,
         root,
@@ -981,22 +1118,7 @@ fn compile_module(module: ShaderModule) -> Result<(Vec<u8>, Vec<u8>)> {
             compile(fragment, "effect_fragment", false)?,
         ));
     }
-    let prefix = match module {
-        ShaderModule::Quad => "quad",
-        ShaderModule::Shadow => "shadow",
-        ShaderModule::BlurDownsample => "blur_downsample",
-        ShaderModule::BlurUpsample => "blur_upsample",
-        ShaderModule::BlurRect => "blur_rect",
-        ShaderModule::Underline => "underline",
-        ShaderModule::PathTile => "path_tile",
-        ShaderModule::MonochromeSprite => "monochrome_sprite",
-        ShaderModule::SubpixelSprite => "subpixel_sprite",
-        ShaderModule::PolychromeSprite => "polychrome_sprite",
-        ShaderModule::VnLayer => "vn_layer",
-        ShaderModule::VnUnderlay => "vn_underlay",
-        ShaderModule::BackdropLinear => "backdrop_linear",
-        ShaderModule::Effect(_) => bail!("Effect shaders require their shared vertex stage"),
-    };
+    let prefix = module_name(module).context("missing primitive name")?;
     Ok((
         compile(PRIMITIVES, &format!("{prefix}_vertex"), true)?,
         compile(PRIMITIVES, &format!("{prefix}_fragment"), false)?,

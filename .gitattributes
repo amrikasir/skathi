@@ -6,6 +6,7 @@
 *.ico binary
 *.skpk binary
 *.dxil binary
+*.skrs binary
 *.woff binary
 *.woff2 binary
 *.ttf binary

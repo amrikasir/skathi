@@ -2,12 +2,14 @@
 //! DirectX renderer: the same Dual-Kawase pyramid, the same grouping, the same
 //! effect pipeline table.
 
+use super::shader_bindings as slot;
 use super::{
     BACKDROP_SHADERS, BLUR_SHADERS, EFFECT_VERTEX_SHADER, GroupDraw, InstanceBinding,
     WgpuBindGroupLayouts, WgpuRendererCore,
 };
 use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
+use gpui::support::collections::FxHashMap;
 use gpui::{
     BackdropBlurRect, BackdropRequest, EffectQuad, MAX_BACKDROP_BLUR_KERNEL_LEVELS, Scene,
     effect_id,
@@ -47,12 +49,15 @@ struct EffectGlobals {
     pad: [u32; 2],
 }
 
+gpui::assert_renderer_globals_layout!(FrameGlobals, EffectGlobals, pad);
+
 #[derive(Default)]
 pub(super) enum BackdropState {
     /// Built on the first frame that paints a backdrop primitive.
     #[default]
     Unbuilt,
     /// Being built off the frame path; that first frame waits for it.
+    #[cfg(not(target_family = "wasm"))]
     Building(std::thread::JoinHandle<Result<WgpuBackdrop>>),
     Ready(Box<WgpuBackdrop>),
     Unavailable,
@@ -68,13 +73,14 @@ impl BackdropState {
     pub(super) fn ready(&self) -> Option<&WgpuBackdrop> {
         match self {
             BackdropState::Ready(backdrop) => Some(backdrop),
-            BackdropState::Unbuilt | BackdropState::Building(_) | BackdropState::Unavailable => {
-                None
-            }
+            BackdropState::Unbuilt | BackdropState::Unavailable => None,
+            #[cfg(not(target_family = "wasm"))]
+            BackdropState::Building(_) => None,
         }
     }
 
     /// Takes a finished build in; waits for it when `wait`.
+    #[cfg(not(target_family = "wasm"))]
     fn settle(&mut self, wait: bool) {
         let BackdropState::Building(build) = self else {
             return;
@@ -121,7 +127,7 @@ pub(super) struct WgpuBackdrop {
     app_effects_built_in_sync: usize,
     effect_layout: wgpu::PipelineLayout,
     palette_layout: wgpu::PipelineLayout,
-    effect_vertex: wgpu::ShaderModule,
+    effect_vertex: ShaderStage,
     format: wgpu::TextureFormat,
     textures_layout: wgpu::BindGroupLayout,
     effect_globals_buffer: wgpu::Buffer,
@@ -367,20 +373,23 @@ impl WgpuRendererCore {
             ..Default::default()
         });
         pass.set_pipeline(&state.frame_copy);
-        pass.set_bind_group(0, &bind_group, &[]);
+        pass.set_bind_group(slot::GROUP_GLOBALS, &bind_group, &[]);
         pass.draw(0..4, 0..1);
     }
+
+    #[cfg(target_family = "wasm")]
+    pub(super) fn warm_backdrop(&mut self) {}
 
     /// With `gpui::app_effects_prewarm_enabled`, builds the backdrop and
     /// built-in effect pipelines, and the app's effects it selects (again after
     /// a reload), on background threads ahead of the frame that first draws
     /// them. Cheap to call every frame.
+    #[cfg(not(target_family = "wasm"))]
     pub(super) fn warm_backdrop(&mut self) {
         // GL serialises every call on its one context, and WebGL2 draws no effects.
         if !gpui::app_effects_prewarm_enabled()
             || self.uses_texture_instance_data
             || self.adapter_info.backend == wgpu::Backend::Gl
-            || cfg!(target_family = "wasm")
         {
             return;
         }
@@ -390,11 +399,12 @@ impl WgpuRendererCore {
             BackdropState::Unbuilt => {
                 let device = resources.device.clone();
                 let layouts = resources.bind_group_layouts.clone();
+                let shaders = self.shaders.clone();
                 let format = self.target_format;
                 let spawned = std::thread::Builder::new()
                     .name("wgpu-backdrop-warmup".into())
                     .spawn(move || {
-                        let mut backdrop = WgpuBackdrop::new(&device, &layouts, format)?;
+                        let mut backdrop = WgpuBackdrop::new(&device, &layouts, &shaders, format)?;
                         backdrop.warm_app_effects(&device);
                         Ok(backdrop)
                     });
@@ -417,11 +427,13 @@ impl WgpuRendererCore {
             return false;
         }
         let resources = &mut self.resources;
+        #[cfg(not(target_family = "wasm"))]
         resources.backdrop.settle(true);
         if matches!(resources.backdrop, BackdropState::Unbuilt) {
             resources.backdrop = match WgpuBackdrop::new(
                 &resources.device,
                 &resources.bind_group_layouts,
+                &self.shaders,
                 self.target_format,
             ) {
                 Ok(backdrop) => BackdropState::Ready(Box::new(backdrop)),
@@ -471,9 +483,9 @@ impl WgpuRendererCore {
                 .context("backdrop pipelines missing")?;
             let mut pass = super::continue_pass(encoder, &frame.view, "backdrop_blur_composite");
             pass.set_pipeline(&state.blur_rect);
-            pass.set_bind_group(0, &self.resources.globals_bind_group, &[]);
-            pass.set_bind_group(1, &instances.bind_group, &[]);
-            pass.set_bind_group(2, &textures, &[]);
+            pass.set_bind_group(slot::GROUP_GLOBALS, &self.resources.globals_bind_group, &[]);
+            pass.set_bind_group(slot::GROUP_INSTANCES, &instances.bind_group, &[]);
+            pass.set_bind_group(slot::GROUP_TEXTURES, &textures, &[]);
             pass.draw(0..4, instance_range(instances, start, group));
         }
         Ok(())
@@ -522,8 +534,8 @@ impl WgpuRendererCore {
             return;
         };
         pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &state.effect_globals_bind_group, &[]);
-        pass.set_bind_group(1, &instances.bind_group, &[]);
+        pass.set_bind_group(slot::GROUP_GLOBALS, &state.effect_globals_bind_group, &[]);
+        pass.set_bind_group(slot::GROUP_INSTANCES, &instances.bind_group, &[]);
         if let Some(colors) = colors {
             pass.set_bind_group(3, &colors.bind_group, &[]);
         }
@@ -531,9 +543,9 @@ impl WgpuRendererCore {
             Some(_) => {
                 let textures =
                     state.effect_textures(&self.resources.device, [None; 3], [None, None], images);
-                pass.set_bind_group(2, &textures, &[]);
+                pass.set_bind_group(slot::GROUP_TEXTURES, &textures, &[]);
             }
-            None => pass.set_bind_group(2, &state.placeholder_textures, &[]),
+            None => pass.set_bind_group(slot::GROUP_TEXTURES, &state.placeholder_textures, &[]),
         }
         pass.draw(
             0..4,
@@ -569,9 +581,9 @@ impl WgpuRendererCore {
             let pipeline = state.effect(effect_id).context("effect pipeline missing")?;
             let mut pass = super::continue_pass(encoder, &frame.view, "backdrop_effect_composite");
             pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, &state.effect_globals_bind_group, &[]);
-            pass.set_bind_group(1, &instances.bind_group, &[]);
-            pass.set_bind_group(2, &textures, &[]);
+            pass.set_bind_group(slot::GROUP_GLOBALS, &state.effect_globals_bind_group, &[]);
+            pass.set_bind_group(slot::GROUP_INSTANCES, &instances.bind_group, &[]);
+            pass.set_bind_group(slot::GROUP_TEXTURES, &textures, &[]);
             if let Some(colors) = draw
                 .instances
                 .effect_colors
@@ -700,8 +712,8 @@ impl WgpuRendererCore {
                     (region.bottom - region.top) as u32,
                 );
                 pass.set_pipeline(&state.vn_underlay);
-                pass.set_bind_group(0, &resources.globals_bind_group, &[]);
-                pass.set_bind_group(1, &instances.bind_group, &[]);
+                pass.set_bind_group(slot::GROUP_GLOBALS, &resources.globals_bind_group, &[]);
+                pass.set_bind_group(slot::GROUP_INSTANCES, &instances.bind_group, &[]);
                 for picture in &pictures {
                     let Some(atlas) = resources
                         .atlas_texture_bind_groups
@@ -709,7 +721,7 @@ impl WgpuRendererCore {
                     else {
                         continue;
                     };
-                    pass.set_bind_group(2, &atlas.bind_group, &[]);
+                    pass.set_bind_group(slot::GROUP_TEXTURES, &atlas.bind_group, &[]);
                     let instance = instances.first_instance + picture.order;
                     pass.draw(0..4, instance..instance + 1);
                     draw.scene.vn_drew_underlay(picture);
@@ -758,7 +770,7 @@ impl WgpuRendererCore {
                 (rect.bottom - rect.top) as u32,
             );
             pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
+            pass.set_bind_group(slot::GROUP_GLOBALS, &bind_group, &[]);
             pass.draw(0..4, 0..1);
         };
 
@@ -850,11 +862,11 @@ fn source_bind_group(
         layout,
         entries: &[
             wgpu::BindGroupEntry {
-                binding: 0,
+                binding: slot::TEXTURE_SOURCE,
                 resource: wgpu::BindingResource::TextureView(source),
             },
             wgpu::BindGroupEntry {
-                binding: 1,
+                binding: slot::TEXTURE_SAMPLER,
                 resource: wgpu::BindingResource::Sampler(&state.clamp_sampler),
             },
         ],
@@ -965,6 +977,7 @@ impl WgpuBackdrop {
     fn new(
         device: &wgpu::Device,
         layouts: &WgpuBindGroupLayouts,
+        shaders: &gpui::RenderShaders,
         format: wgpu::TextureFormat,
     ) -> Result<Self> {
         let texture_entry = |binding| wgpu::BindGroupLayoutEntry {
@@ -980,9 +993,9 @@ impl WgpuBackdrop {
         let textures_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("backdrop_textures_layout"),
             entries: &[
-                texture_entry(0),
+                texture_entry(slot::TEXTURE_SOURCE),
                 wgpu::BindGroupLayoutEntry {
-                    binding: 1,
+                    binding: slot::TEXTURE_SAMPLER,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
@@ -992,9 +1005,9 @@ impl WgpuBackdrop {
                 texture_entry(4),
                 texture_entry(5),
                 texture_entry(6),
-                texture_entry(7),
+                texture_entry(slot::TEXTURE_CONTENT),
                 texture_entry(8),
-                texture_entry(10),
+                texture_entry(slot::TEXTURE_PAGE),
                 wgpu::BindGroupLayoutEntry {
                     binding: 9,
                     visibility: wgpu::ShaderStages::FRAGMENT,
@@ -1008,7 +1021,7 @@ impl WgpuBackdrop {
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("effect_globals_layout"),
                 entries: &[wgpu::BindGroupLayoutEntry {
-                    binding: 0,
+                    binding: slot::FRAME_GLOBALS,
                     visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
@@ -1028,7 +1041,7 @@ impl WgpuBackdrop {
             label: Some("effect_globals"),
             layout: &effect_globals_layout,
             entries: &[wgpu::BindGroupEntry {
-                binding: 0,
+                binding: slot::FRAME_GLOBALS,
                 resource: effect_globals_buffer.as_entire_binding(),
             }],
         });
@@ -1094,9 +1107,7 @@ impl WgpuBackdrop {
         // A half-float frame is an HDR window's: its blur keeps light above
         // SDR white, as `sk_finish` does with `sk_extended_range`.
         let extended = format == LINEAR_FORMAT;
-        let variant = |name: &'static str, extended_name: &'static str| {
-            if extended { extended_name } else { name }
-        };
+        let mut modules = ShaderModules::new(device, shaders, false);
         let (
             blur_downsample,
             blur_upsample,
@@ -1106,56 +1117,86 @@ impl WgpuBackdrop {
             effect_vertex,
             linear_pipelines,
         ) = capture_validation(device, || {
-            let blur = shader_module(device, "backdrop_blur_shaders", BLUR_SHADERS);
-            let composite = shader_module(device, "backdrop_shaders", BACKDROP_SHADERS);
-            let effect_vertex = shader_module(device, "effect_vertex", EFFECT_VERTEX_SHADER);
-            let pass_in = |label, fragment, format| {
+            let [
+                pass_vertex,
+                down,
+                up,
+                down_extended,
+                up_extended,
+                linear,
+                copy,
+            ] = [
+                ("backdrop_pass_vertex", "vs_blur_pass"),
+                ("blur_downsample_fragment", "fs_blur_downsample"),
+                ("blur_upsample_fragment", "fs_blur_upsample"),
+                (
+                    "blur_downsample_extended_fragment",
+                    "fs_blur_downsample_extended",
+                ),
+                (
+                    "blur_upsample_extended_fragment",
+                    "fs_blur_upsample_extended",
+                ),
+                ("backdrop_linear_fragment", "fs_backdrop_linear"),
+                ("frame_copy_fragment", "fs_frame_copy"),
+            ]
+            .map(|(entry, legacy)| modules.stage(entry, legacy, BLUR_SHADERS));
+            let rect = if extended {
+                modules.stage(
+                    "blur_rect_extended_fragment",
+                    "fs_blur_rect_extended",
+                    BACKDROP_SHADERS,
+                )
+            } else {
+                modules.stage("blur_rect_fragment", "fs_blur_rect", BACKDROP_SHADERS)
+            };
+            let pass = |label, fragment, format| {
                 render_pipeline(
                     device,
                     label,
                     &pass_layout,
-                    (&blur, "vs_blur_pass"),
-                    (&blur, fragment),
+                    &pass_vertex,
+                    fragment,
                     format,
                     None,
                 )
             };
-            let pass = |label, fragment| pass_in(label, fragment, format);
             (
                 pass(
                     "backdrop_blur_downsample",
-                    variant("fs_blur_downsample", "fs_blur_downsample_extended"),
+                    if extended { &down_extended } else { &down },
+                    format,
                 ),
                 pass(
                     "backdrop_blur_upsample",
-                    variant("fs_blur_upsample", "fs_blur_upsample_extended"),
+                    if extended { &up_extended } else { &up },
+                    format,
                 ),
                 render_pipeline(
                     device,
                     "backdrop_blur_rect",
                     &blur_rect_layout,
-                    (&composite, "vs_blur_rect"),
-                    (&composite, variant("fs_blur_rect", "fs_blur_rect_extended")),
+                    &modules.stage("blur_rect_vertex", "vs_blur_rect", BACKDROP_SHADERS),
+                    &rect,
                     format,
                     None,
                 ),
-                pass("backdrop_frame_copy", "fs_frame_copy"),
+                pass("backdrop_frame_copy", &copy, format),
                 render_pipeline(
                     device,
                     "vn_underlay",
                     &underlay_layout,
-                    (&composite, "vs_vn_underlay"),
-                    (&composite, "fs_vn_underlay"),
+                    &modules.stage("vn_underlay_vertex", "vs_vn_underlay", BACKDROP_SHADERS),
+                    &modules.stage("vn_underlay_fragment", "fs_vn_underlay", BACKDROP_SHADERS),
                     format,
                     Some(DESTINATION_OVER),
                 ),
-                effect_vertex,
+                modules.stage("effect_vertex", "vs_effect", EFFECT_VERTEX_SHADER),
                 [
-                    ("backdrop_linear", "fs_backdrop_linear"),
-                    ("backdrop_linear_downsample", "fs_blur_downsample_extended"),
-                    ("backdrop_linear_upsample", "fs_blur_upsample_extended"),
-                ]
-                .map(|(label, fragment)| pass_in(label, fragment, LINEAR_FORMAT)),
+                    pass("backdrop_linear", &linear, LINEAR_FORMAT),
+                    pass("backdrop_linear_downsample", &down_extended, LINEAR_FORMAT),
+                    pass("backdrop_linear_upsample", &up_extended, LINEAR_FORMAT),
+                ],
             )
         })?;
         let [backdrop_linear, linear_downsample, linear_upsample] = linear_pipelines;
@@ -1167,8 +1208,8 @@ impl WgpuBackdrop {
                 device,
                 "effect_punch",
                 &effect_layout,
-                (&effect_vertex, "vs_effect"),
-                (&effect_vertex, "fs_punch"),
+                &effect_vertex,
+                &modules.stage("punch_fragment", "fs_punch", EFFECT_VERTEX_SHADER),
                 format,
                 Some(DESTINATION_OUT),
             )
@@ -1185,8 +1226,8 @@ impl WgpuBackdrop {
                 device,
                 "effect_content",
                 &effect_layout,
-                (&effect_vertex, "vs_effect"),
-                (&effect_vertex, "fs_content"),
+                &effect_vertex,
+                &modules.stage("content_fragment", "fs_content", EFFECT_VERTEX_SHADER),
                 format,
                 Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
             )
@@ -1264,6 +1305,7 @@ impl WgpuBackdrop {
     }
 
     /// Builds the app's effects changed by a reload on a background thread.
+    #[cfg(not(target_family = "wasm"))]
     fn warm_app_effects(&mut self, device: &std::sync::Arc<wgpu::Device>) {
         let device = device.clone();
         let (layout, palette, vertex, format) = (
@@ -1440,7 +1482,7 @@ impl WgpuBackdrop {
 fn build_builtin_effect_pipelines(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
-    vertex: &wgpu::ShaderModule,
+    vertex: &ShaderStage,
     format: wgpu::TextureFormat,
 ) -> Vec<Option<wgpu::RenderPipeline>> {
     let mut pipelines = Vec::new();
@@ -1490,17 +1532,17 @@ fn textures_bind_group(
         label: Some("effect_textures"),
         layout,
         entries: &[
-            texture(0, blurred),
-            sampler(1, clamp),
+            texture(slot::TEXTURE_SOURCE, blurred),
+            sampler(slot::TEXTURE_SAMPLER, clamp),
             texture(2, snapshot),
             texture(3, image0),
             texture(4, image1),
             texture(5, image2),
             texture(6, image3),
-            texture(7, content),
+            texture(slot::TEXTURE_CONTENT, content),
             texture(8, history),
             sampler(9, repeat),
-            texture(10, page),
+            texture(slot::TEXTURE_PAGE, page),
         ],
     })
 }
@@ -1591,7 +1633,7 @@ const DESTINATION_OUT: wgpu::BlendState = wgpu::BlendState {
 fn app_effect_pipeline(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
-    vertex: &wgpu::ShaderModule,
+    vertex: &ShaderStage,
     format: wgpu::TextureFormat,
     effect: &gpui::AppEffect,
 ) -> Result<AppEffectPipeline> {
@@ -1625,7 +1667,7 @@ fn app_effect_pipeline(
 fn effect_pipeline(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
-    vertex: &wgpu::ShaderModule,
+    vertex: &ShaderStage,
     name: &str,
     wgsl: &str,
     format: wgpu::TextureFormat,
@@ -1633,27 +1675,71 @@ fn effect_pipeline(
 ) -> Result<wgpu::RenderPipeline> {
     let label = format!("effect_{name}");
     capture_validation(device, || {
-        let fragment = shader_module(device, &label, wgsl);
+        let fragment = ShaderStage {
+            module: shader_module(device, &label, wgsl),
+            entry: "effect_fragment",
+        };
         // A backdrop effect rewrites every pixel of its quad from its own
         // snapshot. Any other is `sk_finish`'s premultiplied colour, drawn over.
         let blend = (!needs_backdrop).then_some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
-        render_pipeline(
-            device,
-            &label,
-            layout,
-            (vertex, "vs_effect"),
-            (&fragment, "effect_fragment"),
-            format,
-            blend,
-        )
+        render_pipeline(device, &label, layout, vertex, &fragment, format, blend)
     })
 }
 
-pub(super) fn shader_module(
-    device: &wgpu::Device,
-    label: &str,
-    source: &str,
-) -> wgpu::ShaderModule {
+#[derive(Clone)]
+pub(super) struct ShaderStage {
+    module: wgpu::ShaderModule,
+    entry: &'static str,
+}
+
+/// One pipeline build can share a module across several entries in the same shader set.
+pub(super) struct ShaderModules<'a> {
+    device: &'a wgpu::Device,
+    shaders: &'a gpui::RenderShaders,
+    texture: bool,
+    modules: FxHashMap<&'a str, wgpu::ShaderModule>,
+}
+
+impl<'a> ShaderModules<'a> {
+    pub(super) fn new(
+        device: &'a wgpu::Device,
+        shaders: &'a gpui::RenderShaders,
+        texture: bool,
+    ) -> Self {
+        Self {
+            device,
+            shaders,
+            texture,
+            modules: FxHashMap::default(),
+        }
+    }
+
+    pub(super) fn stage(
+        &mut self,
+        entry: &'static str,
+        legacy: &'static str,
+        fallback: &'static str,
+    ) -> ShaderStage {
+        let (source, entry) = match self
+            .shaders
+            .set()
+            .and_then(|set| set.wgsl(self.texture, entry))
+        {
+            Some(source) => (source, entry),
+            None => (fallback, legacy),
+        };
+        let module = self
+            .modules
+            .entry(source)
+            .or_insert_with(|| shader_module(self.device, entry, source));
+        ShaderStage {
+            module: module.clone(),
+            entry,
+        }
+    }
+}
+
+fn shader_module(device: &wgpu::Device, label: &str, source: &str) -> wgpu::ShaderModule {
     device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some(label),
         source: wgpu::ShaderSource::Wgsl(source.into()),
@@ -1677,8 +1763,8 @@ pub(super) fn render_pipeline(
     device: &wgpu::Device,
     label: &str,
     layout: &wgpu::PipelineLayout,
-    vertex: (&wgpu::ShaderModule, &str),
-    fragment: (&wgpu::ShaderModule, &str),
+    vertex: &ShaderStage,
+    fragment: &ShaderStage,
     format: wgpu::TextureFormat,
     blend: Option<wgpu::BlendState>,
 ) -> wgpu::RenderPipeline {
@@ -1686,14 +1772,14 @@ pub(super) fn render_pipeline(
         label: Some(label),
         layout: Some(layout),
         vertex: wgpu::VertexState {
-            module: vertex.0,
-            entry_point: Some(vertex.1),
+            module: &vertex.module,
+            entry_point: Some(vertex.entry),
             buffers: &[],
             compilation_options: wgpu::PipelineCompilationOptions::default(),
         },
         fragment: Some(wgpu::FragmentState {
-            module: fragment.0,
-            entry_point: Some(fragment.1),
+            module: &fragment.module,
+            entry_point: Some(fragment.entry),
             targets: &[Some(wgpu::ColorTargetState {
                 format,
                 blend,
@@ -2071,6 +2157,61 @@ pub(super) mod tests {
                 .backdrop
                 .ready()
                 .context("backdrop pipelines were not built")
+        }
+
+        #[test]
+        #[ignore = "installs a process-wide shader set; run this test in isolation"]
+        fn installed_backdrop_shaders_survive_prewarm_and_reload() -> Result<()> {
+            let original = std::fs::read(gpui::shader_fixture::generated("wgpu.skrs"))?;
+            let mut muted = original.clone();
+            // Change only this entry's body, keeping the packed blob lengths and ABI.
+            let entry = b"fn blur_rect_fragment(";
+            let start = muted
+                .windows(entry.len())
+                .position(|w| w == entry)
+                .context("missing blur_rect_fragment")?;
+            let code = std::str::from_utf8(&muted[start..])?;
+            let body = start + code.find('{').context("missing fragment body")? + 1;
+            let end = start + code.find("\n}").context("missing end of fragment")?;
+            muted[body..end].fill(b' ');
+            muted[body..body + 8].copy_from_slice(b"discard;");
+            let scene = || {
+                let mut scene = split_scene();
+                scene.insert_primitive(blur_rect());
+                scene
+            };
+            gpui::set_render_shaders(gpui::RenderShaderSet::parse(muted.clone())?)?;
+            for mode in [gpui::AppEffectsPrewarm::Off, gpui::AppEffectsPrewarm::All] {
+                let _setting = Prewarm::set(mode);
+                let mut renderer = WgpuHeadlessRenderer::new()?;
+                let warm = gpui::app_effects_prewarm_enabled()
+                    && renderer.core.adapter_info.backend != wgpu::Backend::Gl;
+                assert_eq!(
+                    matches!(renderer.core.resources.backdrop, BackdropState::Building(_)),
+                    warm
+                );
+                let untouched = [0, 0, 0, 255];
+                assert_eq!(pixel(&render(&mut renderer, scene())?, 33, 32), untouched);
+                let state = backdrop(&renderer)?;
+                assert!(state.punch.is_some() && state.content.is_some());
+                assert!(state.effects.iter().all(Option::is_some));
+
+                // Reload with one ready cache and one unclaimed background build.
+                let mut pending = warm.then(WgpuHeadlessRenderer::new).transpose()?;
+                gpui::reload_render_shaders(gpui::RenderShaderSet::parse(original.clone())?)?;
+                for current in std::iter::once(&mut renderer).chain(pending.as_mut()) {
+                    let edge = pixel(&render(current, scene())?, 33, 32);
+                    assert!(
+                        (17..240).contains(&edge[0]),
+                        "expected blur after reload: {edge:?}"
+                    );
+                }
+
+                gpui::reload_render_shaders(gpui::RenderShaderSet::parse(muted.clone())?)?;
+                assert_eq!(pixel(&render(&mut renderer, scene())?, 33, 32), untouched);
+                backdrop(&renderer)?;
+            }
+            Ok(())
         }
 
         #[test]
@@ -2816,7 +2957,11 @@ pub(super) mod tests {
             let device = renderer.core.resources.device.clone();
             let layout = pipeline_layout(&device, "broken_effect_layout", &[]);
             let vertex = capture_validation(&device, || {
-                shader_module(&device, "effect_vertex", EFFECT_VERTEX_SHADER)
+                ShaderModules::new(&device, &renderer.core.shaders, false).stage(
+                    "effect_vertex",
+                    "vs_effect",
+                    EFFECT_VERTEX_SHADER,
+                )
             })?;
             let result = effect_pipeline(
                 &device,

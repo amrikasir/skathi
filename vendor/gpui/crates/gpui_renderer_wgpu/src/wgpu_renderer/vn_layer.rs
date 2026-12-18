@@ -4,9 +4,10 @@
 //! color matrix and text background stack.
 
 use super::backdrop::{
-    FrameTarget, TargetTexture, capture_validation, create_target_texture, effects_advisory,
-    pipeline_layout, render_pipeline, shader_module,
+    FrameTarget, ShaderModules, TargetTexture, capture_validation, create_target_texture,
+    effects_advisory, pipeline_layout, render_pipeline,
 };
+use super::shader_bindings as slot;
 use super::{GroupDraw, InstanceBinding, VN_LAYER_SHADERS, WgpuRendererCore, continue_pass};
 use anyhow::Result;
 use gpui::{Scene, VN_PRERENDER_SETS, VnLayer, VnTextBackground, vn_layer_flags};
@@ -65,6 +66,11 @@ enum PipelineState {
 }
 
 impl VnLayerState {
+    pub(super) fn invalidate_pipelines(&mut self) {
+        self.pipeline = PipelineState::Unbuilt;
+        self.plus_lighter_pipeline = PipelineState::Unbuilt;
+    }
+
     pub(super) fn invalidate_targets(&mut self) {
         self.targets.clear();
         self.shared_targets.clear();
@@ -242,10 +248,10 @@ impl WgpuRendererCore {
         };
         let mut pass = continue_pass(encoder, &frame.view, "vn_layer_composite");
         pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &self.resources.globals_bind_group, &[]);
-        pass.set_bind_group(1, layers, &[]);
-        pass.set_bind_group(2, &texture, &[]);
-        pass.set_bind_group(3, &mask, &[]);
+        pass.set_bind_group(slot::GROUP_GLOBALS, &self.resources.globals_bind_group, &[]);
+        pass.set_bind_group(slot::GROUP_INSTANCES, layers, &[]);
+        pass.set_bind_group(slot::GROUP_TEXTURES, &texture, &[]);
+        pass.set_bind_group(slot::GROUP_MASK, &mask, &[]);
         pass.draw(0..4, index as u32..index as u32 + 1);
     }
 
@@ -395,13 +401,13 @@ impl WgpuRendererCore {
                 wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING
             };
             *slot = match capture_validation(&device, || {
-                let module = shader_module(&device, "vn_layer_shaders", VN_LAYER_SHADERS);
+                let mut modules = ShaderModules::new(&device, &self.shaders, false);
                 render_pipeline(
                     &device,
                     "vn_layer",
                     &layout,
-                    (&module, "vs_vn_layer"),
-                    (&module, "fs_vn_layer"),
+                    &modules.stage("vn_layer_vertex", "vs_vn_layer", VN_LAYER_SHADERS),
+                    &modules.stage("vn_layer_fragment", "fs_vn_layer", VN_LAYER_SHADERS),
                     format,
                     Some(blend),
                 )
@@ -579,10 +585,10 @@ impl WgpuRendererCore {
             return;
         };
         pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &self.resources.globals_bind_group, &[]);
-        pass.set_bind_group(1, &layers.bind_group, &[]);
-        pass.set_bind_group(2, source, &[]);
-        pass.set_bind_group(3, source, &[]);
+        pass.set_bind_group(slot::GROUP_GLOBALS, &self.resources.globals_bind_group, &[]);
+        pass.set_bind_group(slot::GROUP_INSTANCES, &layers.bind_group, &[]);
+        pass.set_bind_group(slot::GROUP_TEXTURES, source, &[]);
+        pass.set_bind_group(slot::GROUP_MASK, source, &[]);
         pass.draw(0..4, index as u32..index as u32 + 1);
     }
 }

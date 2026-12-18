@@ -61,6 +61,16 @@ jobs:
       # Downloads the pinned redslangc, which the effect tests then use from the cache.
       - name: Generated effect shaders are current
         run: bun run shaders:check
+      - name: Check renderer layouts, entry points and WGSL
+        run: |
+          bun run renderer-shaders:check --dump-sources
+          bun test --timeout 30000 scripts/renderer-layout.test.ts scripts/renderer-shaders.test.ts scripts/renderer-final-color.test.ts
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: ${{ !cancelled() }}
+        with:
+          name: renderer-sources
+          path: crates/sk-render-shaders/generated/
+          if-no-files-found: ignore
       - name: Precompiled runtime shaders are current
         run: bun run runtime-shaders:check
       - uses: ./.github/actions/css-checker
@@ -174,6 +184,55 @@ jobs:
           for f in crates/sk-effects/generated/*.metal; do
             xcrun -sdk macosx metal -c "$f" -o /dev/null
           done
+      - if: runner.os == 'Windows' || runner.os == 'macOS'
+        name: Build native renderer sets from Slang
+        shell: bash
+        run: bun run renderer-shaders --out-dir "$RUNNER_TEMP/renderer-sets"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: runner.os == 'Windows' || runner.os == 'macOS'
+        with:
+          name: renderer-sets-${{ runner.os }}
+          path: ${{ runner.temp }}/renderer-sets/*.skrs
+          if-no-files-found: error
+      - if: runner.os == 'macOS'
+        name: Compare renderer shaders on Metal
+        id: metal_comparison
+        env:
+          SK_RENDER_FIXTURE_DIR: ${{ runner.temp }}/renderer-sets
+        run: >-
+          cargo test --locked --manifest-path vendor/gpui/Cargo.toml --target-dir target
+          -p skathi-gpui-apple --lib --target ${{ matrix.target }}
+          metal_renderer::tests::metal_slang_quads -- --exact --ignored --nocapture
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: failure() && steps.metal_comparison.outcome == 'failure'
+        with:
+          name: renderer-diffs-macOS
+          path: ${{ runner.temp }}/renderer-sets/*.rgba
+          if-no-files-found: ignore
+      - if: runner.os == 'macOS'
+        name: Run Metal renderer tests with the compiled set installed
+        env:
+          SK_RENDER_FIXTURE_DIR: ${{ runner.temp }}/renderer-sets
+          SK_RENDER_TEST_SET: macos
+        shell: bash
+        run: |
+          tests=(cargo test --locked --manifest-path vendor/gpui/Cargo.toml --target-dir target
+                 -p skathi-gpui-apple --lib --target ${{ matrix.target }})
+          "${tests[@]}" metal_renderer:: -- --test-threads=1
+          "${tests[@]}" metal_renderer::vn_layer::tests::reloading_shaders_invalidates_compositing_pipelines_on_the_next_frame \
+            -- --exact --ignored
+          SK_EFFECTS_DIR="$PWD/crates/sk-effects/generated" "${tests[@]}" \
+            metal_renderer::backdrop::tests::app_effects_from_the_effects_dir_compile_and_draw -- --exact --ignored
+      - if: runner.os == 'Windows' || runner.os == 'macOS'
+        name: Check precompiled renderer sets
+        shell: bash
+        run: |
+          targets=(wgpu d3d12)
+          if [[ "$RUNNER_OS" == macOS ]]; then targets=(wgpu macos ios simulator); fi
+          for target in "${targets[@]}"; do
+            cmp "crates/sk-render-shaders/sets/$target.skrs" "$RUNNER_TEMP/renderer-sets/$target.skrs"
+          done
+          bun test --timeout 30000 scripts/renderer-final-color.test.ts
       - name: Check Web Crypto support table
         run: bun run webcrypto:check
       - name: Check out Web Crypto platform tests
@@ -258,7 +317,7 @@ jobs:
         working-directory: vendor/gpui
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
-        # Two tests create HWNDs and one measures GPU time on hardware.
+        # Two tests create HWNDs and one requires GPU timestamps on hardware.
         run: >-
           cargo test --locked -p skathi-gpui-windows --lib --target ${{ matrix.target }}
           directx12:: -- --include-ignored --test-threads=1 --nocapture
@@ -360,6 +419,21 @@ jobs:
           echo "WAYLAND_DISPLAY=$socket" >> "$GITHUB_ENV"
           echo "SWAYSOCK=$(find "$XDG_RUNTIME_DIR" -type s -name 'sway-ipc.*.sock' -print -quit)" >> "$GITHUB_ENV"
           echo "SK_TEST_SWAY=1" >> "$GITHUB_ENV"
+      - if: matrix.target == 'x86_64-unknown-linux-gnu'
+        name: Compare renderer shaders on lavapipe
+        run: >-
+          cargo test --locked --manifest-path vendor/gpui/Cargo.toml --target-dir target
+          -p skathi-gpui-wgpu --lib --target ${{ matrix.target }}
+          -- --exact --include-ignored --nocapture
+          wgpu_renderer::tests::wgsl_preparation_keeps_parse_and_validation_errors_for_wgpu
+          wgpu_renderer::tests::wgpu_slang_quads
+      - if: matrix.target == 'x86_64-unknown-linux-gnu'
+        name: Reload backdrop shaders on lavapipe
+        run: >-
+          cargo test --locked --manifest-path vendor/gpui/Cargo.toml --target-dir target
+          -p skathi-gpui-wgpu --lib --target ${{ matrix.target }}
+          wgpu_renderer::backdrop::tests::gpu::installed_backdrop_shaders_survive_prewarm_and_reload
+          -- --exact --ignored --nocapture
       - if: runner.os == 'Linux'
         name: Isolate helper startup and host exit
         run: dbus-run-session -- cargo test --locked -p sk-app --test isolate_host --target ${{ matrix.target }}
@@ -539,6 +613,11 @@ jobs:
           [ -n "$socket" ] || { cat "$RUNNER_TEMP/sway.log"; exit 1; }
           echo "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR" >> "$GITHUB_ENV"
           echo "WAYLAND_DISPLAY=$socket" >> "$GITHUB_ENV"
+      - name: Compare renderer shaders on Vulkan 1.1
+        run: >-
+          cargo test --locked --manifest-path vendor/gpui/Cargo.toml --target-dir target
+          -p skathi-gpui-wgpu --lib --target aarch64-unknown-linux-gnu
+          wgpu_renderer::tests::wgpu_slang_quads -- --exact --ignored --nocapture
       - name: Specs on the iot host
         id: iot_specs
         working-directory: packages/test

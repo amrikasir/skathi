@@ -1,8 +1,9 @@
 use super::WgpuRendererCore;
 use super::backdrop::{
-    TargetTexture, capture_validation, create_target_texture, pipeline_layout, render_pipeline,
-    shader_module,
+    ShaderModules, TargetTexture, capture_validation, create_target_texture, pipeline_layout,
+    render_pipeline,
 };
+use super::shader_bindings as slot;
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use gpui::HdrOutput;
@@ -46,13 +47,38 @@ pub(super) struct HdrState {
 }
 
 impl HdrState {
-    fn new(device: &wgpu::Device, output: HdrOutput) -> Result<Self> {
+    fn pipeline(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        shaders: &gpui::RenderShaders,
+        texture: bool,
+    ) -> Result<wgpu::RenderPipeline> {
+        capture_validation(device, || {
+            let mut modules = ShaderModules::new(device, shaders, texture);
+            render_pipeline(
+                device,
+                "hdr_output",
+                &pipeline_layout(device, "hdr_output_layout", &[layout]),
+                &modules.stage("hdr_output_vertex", "vs_hdr_output", HDR_OUTPUT_SHADER),
+                &modules.stage("hdr_output_fragment", "fs_hdr_output", HDR_OUTPUT_SHADER),
+                HDR_FORMAT,
+                None,
+            )
+        })
+    }
+
+    fn new(
+        device: &wgpu::Device,
+        output: HdrOutput,
+        shaders: &gpui::RenderShaders,
+        texture: bool,
+    ) -> Result<Self> {
         let fragment = wgpu::ShaderStages::FRAGMENT;
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("hdr_output_layout"),
             entries: &[
                 wgpu::BindGroupLayoutEntry {
-                    binding: 0,
+                    binding: slot::OUTPUT_PARAMS,
                     visibility: fragment,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
@@ -62,7 +88,7 @@ impl HdrState {
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry {
-                    binding: 1,
+                    binding: slot::OUTPUT_SCENE,
                     visibility: fragment,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Float { filterable: false },
@@ -73,18 +99,7 @@ impl HdrState {
                 },
             ],
         });
-        let pipeline = capture_validation(device, || {
-            let module = shader_module(device, "hdr_output", HDR_OUTPUT_SHADER);
-            render_pipeline(
-                device,
-                "hdr_output",
-                &pipeline_layout(device, "hdr_output_layout", &[&layout]),
-                (&module, "vs_hdr_output"),
-                (&module, "fs_hdr_output"),
-                HDR_FORMAT,
-                None,
-            )
-        })?;
+        let pipeline = Self::pipeline(device, &layout, shaders, texture)?;
         let params = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("hdr_output_params"),
             size: size_of::<HdrParams>() as u64,
@@ -102,6 +117,18 @@ impl HdrState {
 }
 
 impl WgpuRendererCore {
+    pub(super) fn reload_hdr_pipeline(&mut self, shaders: &gpui::RenderShaders) -> Result<()> {
+        if let Some(state) = self.hdr.as_mut() {
+            state.pipeline = HdrState::pipeline(
+                &self.resources.device,
+                &state.layout,
+                shaders,
+                self.uses_texture_instance_data,
+            )?;
+        }
+        Ok(())
+    }
+
     /// Switches the frame between the surface's own format and half float;
     /// `false` leaves it as it was.
     pub(super) fn set_hdr_output(
@@ -118,7 +145,12 @@ impl WgpuRendererCore {
             _ => {}
         }
         self.hdr = match output {
-            Some(output) => match HdrState::new(&self.resources.device, output) {
+            Some(output) => match HdrState::new(
+                &self.resources.device,
+                output,
+                &self.shaders,
+                self.uses_texture_instance_data,
+            ) {
                 Ok(state) => Some(Box::new(state)),
                 Err(error) => {
                     log::error!("HDR output is unavailable: {error:#}");
@@ -187,11 +219,11 @@ impl WgpuRendererCore {
             layout: &state.layout,
             entries: &[
                 wgpu::BindGroupEntry {
-                    binding: 0,
+                    binding: slot::OUTPUT_PARAMS,
                     resource: state.params.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
-                    binding: 1,
+                    binding: slot::OUTPUT_SCENE,
                     resource: wgpu::BindingResource::TextureView(scene),
                 },
             ],
@@ -211,7 +243,7 @@ impl WgpuRendererCore {
             ..Default::default()
         });
         pass.set_pipeline(&state.pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
+        pass.set_bind_group(slot::GROUP_GLOBALS, &bind_group, &[]);
         pass.draw(0..3, 0..1);
     }
 }

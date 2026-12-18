@@ -1,7 +1,7 @@
 {
   "schema": 17,
-  "slang": "2026.23.1+redslang.0c8c28d9",
-  "compiler": "redslangc 0.6.0",
+  "slang": "2026.23.1+redslang.f80d4448",
+  "compiler": "redslangc 0.7.1",
   "kind": "user",
   "preludeSha256": "4019dedf1765f45a7e367853cab2131f8b5da0f764ba4111378c4c290a7f660b",
   "effects": [
@@ -20,9 +20,9 @@
       "source": "shaders/pass_linear.slang",
       "sourceSha256": "489e5c10e22d2ce44d9b7259fef753fa2a9c57eaa48f7cec5f43c4c1ac685818",
       "generatedSha256": {
-        "hlsl": "b508de095d9fe9ad39cf63cc7e4c1a4279935525b32f285c950190b6ba9a6e79",
-        "wgsl": "b1d0da5c2deb5c7e3f98f009c2475c1bf6425c3739987aea9b678899b43ab4cb",
-        "metal": "392d59bfc4f4df2298fc705e09e8bae93d52e535ab277ec1b6c1bc2b5dc12e1f"
+        "hlsl": "d8259addb82f4104f6d7b9ebeb986f59945766df3a07b9ec86a76e07c2a4f80a",
+        "wgsl": "d0f909697c8c0de5f3f2d5d3a4237c719cd0781315ac84ebdf28947f8fa0b96b",
+        "metal": "278366161cfc037af7bb47290a24a9de0964408496e738f35b631510139d2ca1"
       },
       "signature": "pass-linear(<length:radius>)",
       "backdropRadiusParam": 0,
@@ -134,9 +134,9 @@
       "source": "shaders/stops.slang",
       "sourceSha256": "2e8a3870d3930188d2cac63ee46c760ed1644c7d3db5f4c2e272fdc7e3a2ea17",
       "generatedSha256": {
-        "hlsl": "b1067912f9cdc592fb45c70a999a8b0615b475ba7a2ba2dfeab7be1835de865d",
-        "wgsl": "c1485aa6d83d61600d1c6f45966da7562365d5a3047230f96e56d3d422da9a66",
-        "metal": "5e124f8f2af3c0792eaaac46827ea6603ae96ad61194ad68c6bb8419b001d02a"
+        "hlsl": "8bfee71990bd76f4e28b3dd6b8d173dc15b0c9712bf3793f648038e1ae93ba01",
+        "wgsl": "9b903d5b94e107e34f78b56a038cc16633700735963c3a2720dd9e01be3ec22c",
+        "metal": "85bdd93ed912fc2048dfc60560ad6c2a198989721315b535b1316d049f842935"
       },
       "signature": "stops(<colors:palette>)",
       "backdropRadiusParam": null,

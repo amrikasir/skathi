@@ -1,16 +1,20 @@
 mod backdrop;
 mod edr;
 mod presented;
+mod shader_bindings;
 mod vn_effect;
 mod vn_layer;
 
 use crate::metal_atlas::MetalAtlas;
 use anyhow::{Context as _, Result};
 use block2::RcBlock;
+pub use gpui::SurfaceBounds;
 use gpui::{
-    AtlasTextureId, Bounds, ContentMask, DevicePixels, EffectQuad, HdrOutput, PaintSurface,
-    PrimitiveBatch, ScaledPixels, Scene, Size, VnBatch, point, size,
+    AtlasTextureId, DevicePixels, EffectQuad, HdrOutput, PaintSurface, PrimitiveBatch, Scene, Size,
+    VnBatch, point, size,
 };
+#[cfg(test)]
+use gpui::{Bounds, ContentMask, ScaledPixels};
 use image::RgbaImage;
 use objc2::{Message, rc::Retained, runtime::ProtocolObject};
 use objc2_core_foundation::{CFRetained, CGSize};
@@ -304,6 +308,7 @@ struct QueueProbe {
 }
 
 pub struct MetalRenderer {
+    shaders: MetalShaders,
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     layer: Option<Retained<CAMetalLayer>>,
     is_apple_gpu: bool,
@@ -323,8 +328,6 @@ pub struct MetalRenderer {
     polychrome_sprites_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     surfaces_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     native_views_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    /// Kept for the backdrop pipelines, built on the first frame that needs them.
-    library: Retained<ProtocolObject<dyn MTLLibrary>>,
     backdrop: backdrop::BackdropState,
     vn_layers: vn_layer::VnLayerState,
     /// Whether this renderer turned the layer's `framebufferOnly` off, so a
@@ -481,20 +484,6 @@ impl MetalRenderer {
         opaque: bool,
         instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
     ) -> Result<Self> {
-        #[cfg(feature = "runtime_shaders")]
-        let library = device
-            .newLibraryWithSource_options_error(
-                &NSString::from_str(SHADERS_SOURCE_FILE),
-                Some(&objc2_metal::MTLCompileOptions::new()),
-            )
-            .context("building Metal library")?;
-        #[cfg(not(feature = "runtime_shaders"))]
-        let library = device
-            .newLibraryWithData_error(&dispatch2::DispatchData::from_static_bytes(
-                SHADERS_METALLIB,
-            ))
-            .context("loading Metal library")?;
-
         fn to_float2_bits(point: gpui::Point<f32>) -> u64 {
             let mut output = point.y.to_bits() as u64;
             output <<= 32;
@@ -536,6 +525,7 @@ impl MetalRenderer {
         }
         .context("allocating unit vertex buffer")?;
 
+        let shaders = MetalShaders::current(&device)?;
         let FramePipelines {
             path_tiles_pipeline_state,
             shadows_pipeline_state,
@@ -545,7 +535,7 @@ impl MetalRenderer {
             polychrome_sprites_pipeline_state,
             surfaces_pipeline_state,
             native_views_pipeline_state,
-        } = FramePipelines::new(&device, &library, MTLPixelFormat::BGRA8Unorm)?;
+        } = FramePipelines::new(&device, &shaders, MTLPixelFormat::BGRA8Unorm)?;
 
         let command_queue = device.newCommandQueue().context("creating command queue")?;
         if layer.is_some() {
@@ -608,7 +598,7 @@ impl MetalRenderer {
             polychrome_sprites_pipeline_state,
             surfaces_pipeline_state,
             native_views_pipeline_state,
-            library,
+            shaders,
             backdrop: backdrop::BackdropState::default(),
             vn_layers: vn_layer::VnLayerState::default(),
             framebuffer_only_lifted: false,
@@ -711,10 +701,11 @@ impl MetalRenderer {
             1.0
         });
         if self.light_limit_pipeline.is_none() {
-            self.light_limit_pipeline = Some(build_light_limit_pipeline_state(
-                &self.device,
-                &self.library,
-            )?);
+            let library = self
+                .shaders
+                .library(&self.device, "vn_light_limit_fragment")?;
+            self.light_limit_pipeline =
+                Some(build_light_limit_pipeline_state(&self.device, &library)?);
         }
         let pipeline = self
             .light_limit_pipeline
@@ -744,7 +735,7 @@ impl MetalRenderer {
         }
         let pipelines = match self.spare_pipelines.take() {
             Some((spare, pipelines)) if spare == format => pipelines,
-            _ => FramePipelines::new(&self.device, &self.library, format)?,
+            _ => FramePipelines::new(&self.device, &self.shaders, format)?,
         };
         let previous = self.swap_pipelines(pipelines);
         self.spare_pipelines = Some((self.target_format, previous));
@@ -1222,6 +1213,16 @@ impl MetalRenderer {
                 "Metal device lost after {}",
                 self.errors.device_lost.get().unwrap()
             ),
+        }
+        if self.shaders.changed() {
+            let shaders = MetalShaders::current(&self.device)?;
+            let pipelines = FramePipelines::new(&self.device, &shaders, self.target_format)?;
+            self.swap_pipelines(pipelines);
+            self.spare_pipelines = None;
+            self.light_limit_pipeline = None;
+            self.backdrop = backdrop::BackdropState::default();
+            self.vn_layers.reset_pipelines();
+            self.shaders = shaders;
         }
         self.frame_effects.clear();
         let mut writer = InstanceBufferWriter::new(
@@ -2360,84 +2361,108 @@ struct FramePipelines {
     native_views_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
 }
 
+type Library = Retained<ProtocolObject<dyn MTLLibrary>>;
+
+#[derive(Clone)]
+enum MetalShaders {
+    Builtin(Library),
+    Installed(gpui::RenderShaders),
+}
+
+impl MetalShaders {
+    fn current(device: &ProtocolObject<dyn MTLDevice>) -> Result<Self> {
+        let shaders = gpui::RenderShaders::current();
+        if shaders.set().is_some() {
+            Ok(Self::Installed(shaders))
+        } else {
+            Self::builtin_library(device).map(Self::Builtin)
+        }
+    }
+
+    fn changed(&self) -> bool {
+        matches!(self, Self::Installed(shaders) if shaders.changed())
+    }
+
+    fn library(&self, device: &ProtocolObject<dyn MTLDevice>, entry: &str) -> Result<Library> {
+        match self {
+            Self::Builtin(library) => Ok(library.clone()),
+            Self::Installed(shaders) => {
+                let set = shaders
+                    .set()
+                    .context("missing installed renderer shader set")?;
+                Self::installed_library(device, set, entry)
+            }
+        }
+    }
+
+    fn installed_library(
+        device: &ProtocolObject<dyn MTLDevice>,
+        set: &gpui::RenderShaderSet,
+        entry: &str,
+    ) -> Result<Library> {
+        use gpui::RenderShaderVariant;
+        let variant = if cfg!(target_os = "macos") {
+            RenderShaderVariant::Macos
+        } else if cfg!(target_env = "sim") {
+            RenderShaderVariant::Simulator
+        } else {
+            RenderShaderVariant::Ios
+        };
+        let bytes = set.module(variant, entry).with_context(|| {
+            format!("missing {variant:?} Metal entry {entry}, install a shader set built for this device")
+        })?;
+        device
+            .newLibraryWithData_error(&dispatch2::DispatchData::from_bytes(bytes))
+            .with_context(|| format!("loading renderer metallib for {entry}"))
+    }
+
+    fn builtin_library(device: &ProtocolObject<dyn MTLDevice>) -> Result<Library> {
+        #[cfg(feature = "runtime_shaders")]
+        let library = device
+            .newLibraryWithSource_options_error(
+                &NSString::from_str(SHADERS_SOURCE_FILE),
+                Some(&objc2_metal::MTLCompileOptions::new()),
+            )
+            .context("building Metal library")?;
+        #[cfg(not(feature = "runtime_shaders"))]
+        let library = device
+            .newLibraryWithData_error(&dispatch2::DispatchData::from_static_bytes(
+                SHADERS_METALLIB,
+            ))
+            .context("loading Metal library")?;
+        Ok(library)
+    }
+}
+
 impl FramePipelines {
     fn new(
         device: &ProtocolObject<dyn MTLDevice>,
-        library: &ProtocolObject<dyn MTLLibrary>,
+        shaders: &MetalShaders,
         format: MTLPixelFormat,
     ) -> Result<Self> {
-        let native_views_pipeline_state = build_pipeline_state(
-            device,
-            library,
-            "native_views",
-            "native_view_vertex",
-            "native_view_fragment",
-            format,
-            false,
-        )?;
-        let path_tiles_pipeline_state = build_pipeline_state(
-            device,
-            library,
-            "path_tiles",
-            "path_tile_vertex",
-            "path_tile_fragment",
-            format,
-            true,
-        )?;
-        let shadows_pipeline_state = build_pipeline_state(
-            device,
-            library,
-            "shadows",
-            "shadow_vertex",
-            "shadow_fragment",
-            format,
-            true,
-        )?;
-        let quads_pipeline_state = build_pipeline_state(
-            device,
-            library,
-            "quads",
-            "quad_vertex",
-            "quad_fragment",
-            format,
-            true,
-        )?;
-        let underlines_pipeline_state = build_pipeline_state(
-            device,
-            library,
-            "underlines",
-            "underline_vertex",
-            "underline_fragment",
-            format,
-            true,
-        )?;
-        let monochrome_sprites_pipeline_state = build_pipeline_state(
-            device,
-            library,
-            "monochrome_sprites",
-            "monochrome_sprite_vertex",
-            "monochrome_sprite_fragment",
-            format,
-            true,
-        )?;
-        let polychrome_sprites_pipeline_state = build_pipeline_state(
-            device,
-            library,
-            "polychrome_sprites",
-            "polychrome_sprite_vertex",
-            "polychrome_sprite_fragment",
-            format,
-            true,
-        )?;
-        let surfaces_pipeline_state = build_pipeline_state(
-            device,
-            library,
-            "surfaces",
-            "surface_vertex",
-            "surface_fragment",
-            format,
-            true,
-        )?;
+        let pipeline = |label, name, blend| {
+            let vertex = format!("{name}_vertex");
+            let library = shaders.library(device, &vertex)?;
+            build_pipeline_state(
+                device,
+                &library,
+                label,
+                &vertex,
+                &format!("{name}_fragment"),
+                format,
+                blend,
+            )
+        };
+        let native_views_pipeline_state = pipeline("native_views", "native_view", false)?;
+        let path_tiles_pipeline_state = pipeline("path_tiles", "path_tile", true)?;
+        let shadows_pipeline_state = pipeline("shadows", "shadow", true)?;
+        let quads_pipeline_state = pipeline("quads", "quad", true)?;
+        let underlines_pipeline_state = pipeline("underlines", "underline", true)?;
+        let monochrome_sprites_pipeline_state =
+            pipeline("monochrome_sprites", "monochrome_sprite", true)?;
+        let polychrome_sprites_pipeline_state =
+            pipeline("polychrome_sprites", "polychrome_sprite", true)?;
+        let surfaces_pipeline_state = pipeline("surfaces", "surface", true)?;
         Ok(Self {
             path_tiles_pipeline_state,
             shadows_pipeline_state,
@@ -2879,13 +2904,6 @@ enum BackdropTextureIndex {
     Page = 13,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-#[repr(C)]
-pub struct SurfaceBounds {
-    pub bounds: Bounds<ScaledPixels>,
-    pub content_mask: ContentMask<ScaledPixels>,
-}
-
 #[cfg(any(test, feature = "test-support"))]
 pub struct MetalHeadlessRenderer {
     renderer: MetalRenderer,
@@ -2932,6 +2950,88 @@ mod tests {
         CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
         CVPixelBufferUnlockBaseAddress, kCVPixelBufferIOSurfacePropertiesKey,
     };
+
+    #[test]
+    #[ignore = "requires a Metal adapter and the renderer shader artifacts"]
+    fn metal_slang_quads() -> Result<()> {
+        use gpui::shader_fixture::{Case, cases, frame, report, shader_set};
+        let shaders = shader_set("macos")?;
+        let device = match MetalRenderer::create_device() {
+            Ok(device) => device,
+            Err(error) if std::env::var_os("CI").is_some() => {
+                eprintln!("Metal renderer comparison skipped, GPU unavailable: {error:#}");
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        let mut renderer = MetalRenderer::new_internal(device, None, true, Default::default())?;
+        let builtin = match &renderer.shaders {
+            MetalShaders::Builtin(library) => library.clone(),
+            MetalShaders::Installed(_) => MetalShaders::builtin_library(&renderer.device)?,
+        };
+        let mut mismatches = Vec::new();
+        for (case, scene) in cases(renderer.sprite_atlas.as_ref())? {
+            let primitive = case.primitive();
+            let label = case.label();
+            let vertex = format!("{primitive}_vertex");
+            let fragment = format!("{primitive}_fragment");
+            let candidate = MetalShaders::installed_library(&renderer.device, &shaders, &vertex)?;
+            let timed = case.timed();
+            let mut reference: Option<Vec<u8>> = None;
+            for (name, library) in [("reference", &builtin), ("Slang", &candidate)] {
+                let mut times = Vec::new();
+                for i in 0..if timed { 21 } else { 1 } {
+                    let start = std::time::Instant::now();
+                    let state = build_pipeline_state(
+                        &renderer.device,
+                        library,
+                        label,
+                        &vertex,
+                        &fragment,
+                        renderer.target_format,
+                        true,
+                    )?;
+                    if i > 0 {
+                        times.push(start.elapsed().as_secs_f64() * 1e3);
+                    }
+                    *match case {
+                        Case::Quads | Case::Solid | Case::Corners => {
+                            &mut renderer.quads_pipeline_state
+                        }
+                        Case::Shadows => &mut renderer.shadows_pipeline_state,
+                        Case::Underlines => &mut renderer.underlines_pipeline_state,
+                        Case::Monochrome => &mut renderer.monochrome_sprites_pipeline_state,
+                        Case::Polychrome => &mut renderer.polychrome_sprites_pipeline_state,
+                    } = state;
+                }
+                let key = format!("Metal {label} {name}");
+                let image = renderer.render_scene_to_image(&scene, frame())?;
+                if timed {
+                    report(&format!("{key} pipeline"), times);
+                    let mut times = Vec::new();
+                    for i in 0..120 {
+                        let buffer = renderer.render_scene(&scene, frame())?;
+                        buffer.waitUntilCompleted();
+                        anyhow::ensure!(buffer.status() == MTLCommandBufferStatus::Completed);
+                        if i >= 20 {
+                            times.push((buffer.GPUEndTime() - buffer.GPUStartTime()) * 1e3);
+                        }
+                    }
+                    report(&format!("{key} GPU"), times);
+                }
+                if let Some(expected) = &reference {
+                    if let Err(error) = case.compare(&key, expected, image.as_raw(), image.width())
+                    {
+                        mismatches.push(error.to_string());
+                    }
+                } else {
+                    reference = Some(image.into_raw());
+                }
+            }
+        }
+        anyhow::ensure!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+        Ok(())
+    }
 
     fn finish_probe(renderer: &mut MetalRenderer) -> Result<()> {
         let drain = renderer

@@ -3,8 +3,8 @@
 //! grouping, the same effect pipeline table.
 
 use super::{
-    BackdropInputIndex, BackdropTextureIndex, GroupDraw, InstanceBinding, MetalRenderer,
-    new_command_encoder_for_texture,
+    BackdropInputIndex, BackdropTextureIndex, GroupDraw, InstanceBinding, Library, MetalRenderer,
+    MetalShaders, new_command_encoder_for_texture,
 };
 use anyhow::{Context as _, Result};
 use gpui::{
@@ -66,7 +66,7 @@ struct EffectGlobals {
     pad: [u32; 2],
 }
 
-const _: () = assert!(mem::size_of::<EffectGlobals>() == 48);
+gpui::assert_renderer_globals_layout!(FrameGlobals, EffectGlobals, pad);
 
 pub(super) type Texture = Retained<ProtocolObject<dyn MTLTexture>>;
 pub(super) type Pipeline = Retained<ProtocolObject<dyn MTLRenderPipelineState>>;
@@ -138,6 +138,7 @@ struct LinearPasses {
 }
 
 pub(super) struct MetalBackdrop {
+    pass_library: Library,
     blur_downsample: Pipeline,
     blur_upsample: Pipeline,
     blur_rect: Pipeline,
@@ -378,13 +379,14 @@ impl MetalRenderer {
         self.backdrop.settle(false);
         match &mut self.backdrop {
             BackdropState::Unbuilt => {
-                let (device, library) = (self.device.clone(), self.library.clone());
+                let device = self.device.clone();
+                let shaders = self.shaders.clone();
                 let format = self.target_format;
                 let spawned = std::thread::Builder::new()
                     .name("metal-backdrop-warmup".into())
                     .spawn(move || {
                         objc2::rc::autoreleasepool(|_| {
-                            let mut backdrop = MetalBackdrop::new(&device, &library, format)?;
+                            let mut backdrop = MetalBackdrop::new(&device, &shaders, format)?;
                             backdrop.warm_app_effects(&device);
                             Ok(BuiltBackdrop(backdrop))
                         })
@@ -403,7 +405,7 @@ impl MetalRenderer {
         self.backdrop.settle(true);
         if matches!(self.backdrop, BackdropState::Unbuilt) {
             self.backdrop =
-                match MetalBackdrop::new(&self.device, &self.library, self.target_format) {
+                match MetalBackdrop::new(&self.device, &self.shaders, self.target_format) {
                     Ok(backdrop) => BackdropState::Ready(Box::new(backdrop)),
                     Err(error) => {
                         effects_advisory(&format!(
@@ -626,7 +628,7 @@ impl MetalRenderer {
         let format = state.format;
         let linear = request.linear_blur();
         let linear_passes = if linear {
-            let passes = state.linear_passes(&self.device, &self.library)?;
+            let passes = state.linear_passes(&self.device)?;
             Some((
                 passes.copy.clone(),
                 passes.downsample.clone(),
@@ -977,17 +979,18 @@ enum Blend {
 impl MetalBackdrop {
     fn new(
         device: &ProtocolObject<dyn MTLDevice>,
-        library: &ProtocolObject<dyn MTLLibrary>,
+        shaders: &MetalShaders,
         format: MTLPixelFormat,
     ) -> Result<Self> {
-        let function = |name: &str| -> Result<Retained<ProtocolObject<dyn MTLFunction>>> {
+        let function = |library: &ProtocolObject<dyn MTLLibrary>, name: &str| {
             library
                 .newFunctionWithName(&NSString::from_str(name))
                 .with_context(|| format!("locating function {name}"))
         };
-        let pass_vertex = function("backdrop_pass_vertex")?;
+        let pass_library = shaders.library(device, "backdrop_pass_vertex")?;
+        let pass_vertex = function(&pass_library, "backdrop_pass_vertex")?;
         let pass = |label: &str, fragment: &str| {
-            let fragment = function(fragment)?;
+            let fragment = function(&pass_library, fragment)?;
             backdrop_pipeline(device, label, &pass_vertex, &fragment, format, Blend::Off)
         };
         // A half-float frame is an EDR window's: its blur keeps light above
@@ -1008,9 +1011,10 @@ impl MetalBackdrop {
             variant("blur_upsample_fragment", "blur_upsample_extended_fragment"),
         )?;
         let frame_copy = pass("backdrop_frame_copy", "frame_copy_fragment")?;
+        let underlay_library = shaders.library(device, "vn_underlay_vertex")?;
         let (underlay_vertex, underlay_fragment) = (
-            function("vn_underlay_vertex")?,
-            function("vn_underlay_fragment")?,
+            function(&underlay_library, "vn_underlay_vertex")?,
+            function(&underlay_library, "vn_underlay_fragment")?,
         );
         let vn_underlay = backdrop_pipeline(
             device,
@@ -1020,9 +1024,12 @@ impl MetalBackdrop {
             format,
             Blend::DestinationOver,
         )?;
-        let blur_rect_vertex = function("blur_rect_vertex")?;
-        let blur_rect_fragment =
-            function(variant("blur_rect_fragment", "blur_rect_extended_fragment"))?;
+        let rect_library = shaders.library(device, "blur_rect_vertex")?;
+        let blur_rect_vertex = function(&rect_library, "blur_rect_vertex")?;
+        let blur_rect_fragment = function(
+            &rect_library,
+            variant("blur_rect_fragment", "blur_rect_extended_fragment"),
+        )?;
         let blur_rect = backdrop_pipeline(
             device,
             "backdrop_blur_rect",
@@ -1032,9 +1039,10 @@ impl MetalBackdrop {
             Blend::Off,
         )?;
 
-        let effect_vertex = function("effect_vertex")?;
+        let effect_library = shaders.library(device, "effect_vertex")?;
+        let effect_vertex = function(&effect_library, "effect_vertex")?;
         let effects = build_builtin_effect_pipelines(device, &effect_vertex, format);
-        let punch = function("punch_fragment")
+        let punch = function(&effect_library, "punch_fragment")
             .and_then(|fragment| {
                 backdrop_pipeline(
                     device,
@@ -1052,7 +1060,7 @@ impl MetalBackdrop {
                 ));
             })
             .ok();
-        let content = function("content_fragment")
+        let content = function(&effect_library, "content_fragment")
             .and_then(|fragment| {
                 backdrop_pipeline(
                     device,
@@ -1095,6 +1103,7 @@ impl MetalBackdrop {
             .context("creating the effect image sampler")?;
 
         let backdrop = Self {
+            pass_library,
             blur_downsample,
             blur_upsample,
             blur_rect,
@@ -1181,12 +1190,9 @@ impl MetalBackdrop {
             });
     }
 
-    fn linear_passes(
-        &mut self,
-        device: &ProtocolObject<dyn MTLDevice>,
-        library: &ProtocolObject<dyn MTLLibrary>,
-    ) -> Result<&LinearPasses> {
+    fn linear_passes(&mut self, device: &ProtocolObject<dyn MTLDevice>) -> Result<&LinearPasses> {
         if self.linear_passes.is_none() {
+            let library = &self.pass_library;
             let vertex = library
                 .newFunctionWithName(&NSString::from_str("backdrop_pass_vertex"))
                 .context("locating function backdrop_pass_vertex")?;
@@ -1549,6 +1555,10 @@ fn effect_pipeline(
     let fragment = library
         .newFunctionWithName(&NSString::from_str("effect_fragment"))
         .context("its Metal source has no `effect_fragment`")?;
+    anyhow::ensure!(
+        fragment.functionType() == objc2_metal::MTLFunctionType::Fragment,
+        "`effect_fragment` must be a Metal fragment function"
+    );
     // A backdrop effect rewrites every pixel of its quad from its own
     // snapshot. Any other is `sk_finish`'s premultiplied colour, drawn over.
     let blend = if needs_backdrop {
@@ -2536,7 +2546,8 @@ pub(super) mod tests {
     fn a_broken_effect_shader_is_an_error_and_its_quads_a_hole() -> Result<()> {
         let mut renderer = renderer()?;
         let vertex = renderer
-            .library
+            .shaders
+            .library(&renderer.device, "effect_vertex")?
             .newFunctionWithName(&NSString::from_str("effect_vertex"))
             .context("effect_vertex")?;
         let broken = frame_effect_pipeline(
@@ -2551,19 +2562,49 @@ pub(super) mod tests {
             broken.is_err(),
             "a shader that does not compile must be refused"
         );
-        let mismatched = frame_effect_pipeline(
+        let kernel = effect_library(&renderer.device, "kernel void effect_fragment() {}")?;
+        let wrong_stage = effect_pipeline(
             &renderer.device,
             &vertex,
-            "mismatched",
-            "#include <metal_stdlib>\nusing namespace metal;\n\
-             struct In { float4 tint [[user(SOMETHING_ELSE)]]; };\n\
-             fragment float4 effect_fragment(In input [[stage_in]]) { return input.tint; }",
-            false,
+            &kernel,
+            "wrong_stage",
             MTLPixelFormat::BGRA8Unorm,
+            false,
+        )
+        .expect_err("a compute kernel cannot be used as a fragment function");
+        assert!(wrong_stage.to_string().contains("fragment function"));
+
+        // Virtual Metal devices can link incompatible varyings. Check the driver's result directly.
+        let library = effect_library(
+            &renderer.device,
+            "#include <metal_stdlib>\nusing namespace metal;\n\
+             struct In { float4 tint [[user(TEXCOORD), flat]]; };\n\
+             fragment float4 effect_fragment(In input [[stage_in]]) { return input.tint; }",
+        )?;
+        let fragment = library
+            .newFunctionWithName(&NSString::from_str("effect_fragment"))
+            .context("effect_fragment")?;
+        let descriptor = MTLRenderPipelineDescriptor::new();
+        descriptor.setVertexFunction(Some(&vertex));
+        descriptor.setFragmentFunction(Some(&fragment));
+        // SAFETY: Attachment zero exists on every render pipeline descriptor.
+        let target = unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) };
+        target.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+        let linked = renderer
+            .device
+            .newRenderPipelineStateWithDescriptor_error(&descriptor);
+        let mismatched = effect_pipeline(
+            &renderer.device,
+            &vertex,
+            &library,
+            "mismatched",
+            MTLPixelFormat::BGRA8Unorm,
+            true,
         );
-        assert!(
+        assert_eq!(
             mismatched.is_err(),
-            "a stage that does not link to the vertex half must be refused"
+            linked.is_err(),
+            "the effect pipeline must propagate Metal's link result"
         );
 
         let missing = effect_id::COUNT + 7;
@@ -2611,6 +2652,33 @@ pub(super) mod tests {
             "#include <metal_stdlib>\nusing namespace metal;\n\
              fragment float4 effect_fragment() {{ return float4({rgb}, 1.0); }}"
         )
+    }
+
+    #[test]
+    fn effect_fragments_receive_the_quad_index() -> Result<()> {
+        let _app_effects = APP_EFFECTS.lock();
+        install_app_effect(
+            "#include <metal_stdlib>\nusing namespace metal;\n\
+             struct In { uint id [[user(TEXCOORD), flat]]; };\n\
+             fragment float4 effect_fragment(In input [[stage_in]]) {\n\
+               return float4(input.id == 0u, input.id == 1u, 0, 1);\n\
+             }",
+        )?;
+        let mut scene = Scene::default();
+        for x in [0., SIDE / 2.] {
+            scene.insert_primitive(EffectQuad {
+                effect_id: effect_id::COUNT,
+                bounds: bounds(x, 0., SIDE / 2., SIDE),
+                content_mask: mask(SIDE, SIDE),
+                opacity: 1.,
+                scale: 1.,
+                ..Default::default()
+            });
+        }
+        let image = render(&mut renderer()?, scene)?;
+        assert_eq!(pixel(&image, 16, 32), [255, 0, 0, 255]);
+        assert_eq!(pixel(&image, 48, 32), [0, 255, 0, 255]);
+        Ok(())
     }
 
     #[test]
