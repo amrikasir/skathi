@@ -292,6 +292,10 @@ impl WindowInvalidator {
         self.inner.borrow().draw_phase == DrawPhase::None
     }
 
+    fn dispatching_focus(&self) -> bool {
+        self.inner.borrow().draw_phase == DrawPhase::Focus
+    }
+
     /// vue-native fork: whether the window is in its paint phase.
     pub fn is_painting(&self) -> bool {
         self.inner.borrow().draw_phase == DrawPhase::Paint
@@ -2164,6 +2168,7 @@ pub struct Window {
     sprite_atlas: Arc<dyn PlatformAtlas>,
     image_atlas_cache: WindowImageAtlasCache,
     last_atlas_scale_factor: f32,
+    final_color: crate::app_effects::WindowFinalColor,
     text_system: Rc<WindowTextSystem>,
     glyph_cache: WindowGlyphCache,
     text_rendering_mode: Rc<Cell<TextRenderingMode>>,
@@ -3658,6 +3663,7 @@ impl Window {
             sprite_atlas,
             image_atlas_cache: WindowImageAtlasCache::new(MAX_INACTIVE_IMAGE_ATLAS_BYTES),
             last_atlas_scale_factor: scale_factor,
+            final_color: Default::default(),
             text_system,
             glyph_cache: WindowGlyphCache::new(),
             text_rendering_mode: cx.text_rendering_mode.clone(),
@@ -4931,6 +4937,9 @@ impl Window {
 
     pub(crate) fn advance_scene_animations(&mut self, cx: &App) {
         let elapsed = cx.background_executor().now() - cx.synced_animation_epoch;
+        if let Some(hook) = &mut self.rendered_frame.scene.final_color {
+            hook.time = elapsed.as_secs_f32();
+        }
         self.rendered_frame.scene.advance_animations(elapsed);
     }
 
@@ -5302,6 +5311,19 @@ impl Window {
     /// with `None`. False when the renderer cannot; the window then stays standard.
     pub fn set_hdr_output(&self, output: Option<HdrOutput>) -> bool {
         self.platform_window.set_hdr_output(output)
+    }
+
+    /// Copies the four float4 parameters for this window's finalColor pass and requests a frame.
+    pub fn set_final_color_params(&mut self, params: [f32; 16]) {
+        self.final_color.params = params;
+        // Focus listeners run after the scene swap, while refresh is suppressed and before present.
+        if self.invalidator.dispatching_focus()
+            && let Some(hook) = &mut self.rendered_frame.scene.final_color
+        {
+            hook.params = params;
+        } else {
+            self.refresh();
+        }
     }
 
     /// vue-native fork: while the window draws HDR, the display's current headroom in units of SDR
@@ -5976,6 +5998,9 @@ impl Window {
         {
             let _profile = crate::native_profiling::current_span("native", "GPUI finish scene");
             self.next_frame.finish(&mut self.rendered_frame);
+            self.next_frame.scene.final_color = self.final_color.frame(self.scale_factor, || {
+                (cx.background_executor().now() - cx.synced_animation_epoch).as_secs_f32()
+            });
             self.vn_settle_captures();
         }
 
