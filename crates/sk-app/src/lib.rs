@@ -606,6 +606,7 @@ fn pump_frame(window: &mut Window, cx: &mut App) {
     }
     crash_window::on_entry_failed(cx);
     if first_wave_waits(window) {
+        sk_tree::settle_container_queries(window, cx);
         idle::rearm_unpaced(window, pump_frame);
         return;
     }
@@ -700,7 +701,9 @@ pub(crate) fn js_wave(window: &mut Window, cx: &mut App, wave: Wave) {
             );
         });
         #[cfg(sk_devtools)]
-        {
+        // A slow first present can run the background tick before the visible app's first
+        // frame. Input and script commands need that frame's layout and focus handlers.
+        if FRAME_NO.get() != 0 || window::page_hidden() {
             sk_runtime::with_commit(devtools::pump);
         }
         js::frame();

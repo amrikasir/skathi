@@ -65,6 +65,8 @@ const SERIAL = new Set([
 ]);
 
 if (process.platform === "linux") {
+  // Sway destroys the calendar's native popup when another host activates between pointer presses.
+  SERIAL.add("date-input");
   // The fluid simulation can monopolize software Vulkan during the frame timing sample.
   SERIAL.add("isolator");
   // A second lavapipe host competes for the delivery budget of the awaited reads.

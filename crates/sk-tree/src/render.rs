@@ -1924,7 +1924,7 @@ pub fn build_root<V: 'static>(window: &mut Window, cx: &mut Context<V>) -> AnyEl
     BUILDS.with(|c| c.set(c.get().wrapping_add(1)));
     LAYOUTS.with(|c| c.set(c.get().wrapping_add(1)));
     // One clock read per frame: nodes animating together must sample the same instant.
-    let now = std::time::Instant::now();
+    let now = crate::containers::layout_time();
     let span = crate::perf::Span::start();
     BUILT.with(|c| c.set(0));
     crate::aria::reset_frame();
@@ -2187,7 +2187,7 @@ pub fn build_subtree<V: 'static>(id: u32, window: &mut Window, cx: &mut Context<
     let _profile_window = sk_runtime::redjs::profiling::WindowScope::enter(windows::key(window));
     let _profile = sk_runtime::redjs::profiling::span("render", "Build secondary window tree");
     LAYOUTS.with(|c| c.set(c.get().wrapping_add(1)));
-    let now = std::time::Instant::now();
+    let now = crate::containers::layout_time();
     arm_pick_hitboxes(window);
     let win = windows::key(window);
     // Registered from the build itself, so "which window paints this node" cannot drift from what
@@ -2272,7 +2272,7 @@ pub(crate) fn build_cached<V: 'static>(
 ) -> AnyElement {
     let _profile_window = sk_runtime::redjs::profiling::WindowScope::enter(windows::key(window));
     let _profile = sk_runtime::redjs::profiling::span("render", "Build cached subtree");
-    let now = std::time::Instant::now();
+    let now = crate::containers::layout_time();
     let span = crate::perf::Span::start();
     let before = BUILT.with(|c| c.get());
     // A boundary renders inside gpui's prepaint, after the build that placed it: no context of that

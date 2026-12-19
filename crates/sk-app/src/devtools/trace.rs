@@ -1,7 +1,7 @@
 //! `trace`: a frame-by-frame record of where the host's time went during an interaction.
 //!
-//! A frame is the span between two `pump_frame` entries. The sk-tree phase counters are drained at
-//! the NEXT frame's start, so a frame's record includes its own draw. Idle frames are not stored:
+//! A frame spans successive pumps, including background ticks while presentation stalls. Counters
+//! drain at the next pump's start so a frame includes its own draw. Idle frames are not stored:
 //! the next active frame carries their count (`idleBefore`).
 //!
 //! It shares `sk_tree::perf`'s counters with `SK_PERF`, so a trace refuses to start while `SK_PERF` is on.
@@ -157,6 +157,10 @@ impl Frame {
 
 pub(crate) fn frame_start() {
     sk_runtime::redjs::profiling::frame_start();
+    pump_start();
+}
+
+pub(crate) fn pump_start() {
     if !active() {
         return;
     }
@@ -942,4 +946,29 @@ fn native_profile_begin(
 
 pub(crate) fn set_recording_window_id(window: u64) {
     sk_runtime::redjs::profiling::set_window_target(window);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_background_pump_before_the_first_frame_keeps_its_own_draw() {
+        start(None).unwrap();
+        pump_start();
+        sk_tree::perf::note_layout_req(1.);
+        pump_done();
+        frame_start();
+        sk_tree::perf::note_build(2., 3);
+        pump_done();
+        frame_start();
+        let wire::Trace::Report(report) = report(true, true).unwrap() else {
+            panic!("expected a trace report");
+        };
+        let frames = report.frames.unwrap();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].draw.as_ref().unwrap().n, 1.);
+        assert!(frames[0].build.is_none());
+        assert_eq!(frames[1].build.as_ref().unwrap().elements, 3.);
+    }
 }

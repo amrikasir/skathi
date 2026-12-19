@@ -8,6 +8,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::time::Instant;
 
 use gpui::{App, Window};
 use sk_css::container::{BLOCK, INLINE};
@@ -50,6 +51,7 @@ thread_local! {
     /// their first style, so it starts no transition from the pass before.
     static BORN: RefCell<HashSet<u32>> = RefCell::new(HashSet::new());
     static CHECKED_AT: Cell<u64> = const { Cell::new(u64::MAX) };
+    static LAYOUT_TIME: Cell<Option<Instant>> = const { Cell::new(None) };
     static PASSES: Cell<u64> = const { Cell::new(0) };
     static RESTYLED: Cell<u64> = const { Cell::new(0) };
     static WARNED: Cell<bool> = const { Cell::new(false) };
@@ -275,8 +277,29 @@ pub(crate) fn invalidate_moved() -> bool {
     true
 }
 
+pub(crate) fn layout_time() -> Instant {
+    LAYOUT_TIME.get().unwrap_or_else(Instant::now)
+}
+
+pub(crate) fn layout(draw: impl FnMut()) {
+    layout_and_settle(true, draw);
+}
+
+// All passes must sample motion at one instant or a transition can move on every retry.
+fn layout_and_settle(draw_first: bool, mut draw: impl FnMut()) {
+    let previous = LAYOUT_TIME.replace(Some(layout_time()));
+    let before = render::layout_count();
+    if draw_first {
+        draw();
+    }
+    if !draw_first || render::layout_count() != before {
+        settle(draw);
+    }
+    LAYOUT_TIME.set(previous);
+}
+
 /// Restyles and lays out again (`draw`) until no watched container moves, after a layout.
-pub(crate) fn settle(mut draw: impl FnMut()) {
+fn settle(mut draw: impl FnMut()) {
     if !watching() {
         return;
     }
@@ -306,15 +329,9 @@ pub(crate) fn settle(mut draw: impl FnMut()) {
 /// The frame's container step, after the pump and before gpui draws: lays the window out now when
 /// it will draw anyway, then settles. Nothing runs while no container is watched.
 pub fn settle_frame(window: &mut Window, cx: &mut App) {
-    if watching() {
-        if window.vn_is_dirty() {
-            window.draw(cx).clear(cx);
-        }
-        if CHECKED_AT.with(Cell::get) != render::layout_count() {
-            settle(|| {
-                window.draw(cx).clear(cx);
-            });
-        }
+    let dirty = window.vn_is_dirty();
+    if watching() && (dirty || CHECKED_AT.get() != render::layout_count()) {
+        layout_and_settle(dirty, || window.draw(cx).clear(cx));
     }
     end_frame();
 }
@@ -575,6 +592,20 @@ mod tests {
         assert!(invalidate_moved());
         restyle_all();
         assert_eq!((style(leaf).0, grow()), (Some(0.25), Some(2.0)));
+    }
+
+    #[test]
+    fn a_container_relayout_samples_the_same_instant_as_the_first_pass() {
+        let (c, leaf, _) = card();
+        let mut times = Vec::new();
+        layout(|| {
+            times.push(layout_time());
+            lay_out(c, 420., 100.);
+        });
+        assert_eq!(times.len(), 2);
+        assert_eq!(times[0], times[1]);
+        assert_eq!(style(leaf).0, Some(0.5));
+        assert!(LAYOUT_TIME.get().is_none());
     }
 
     #[test]

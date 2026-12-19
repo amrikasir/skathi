@@ -5283,6 +5283,11 @@ impl Window {
         self.active.get()
     }
 
+    /// Whether the window keeps input focus despite losing platform activation.
+    pub fn vn_assumes_focus_in_background(&self) -> bool {
+        self.assume_active && !self.platform_window.is_active()
+    }
+
     /// vue-native fork: while `on`, gpui treats this window as active whatever
     /// the operating system says. That covers [`Window::is_window_active`],
     /// the focus paths a frame's focus events carry (with no OS activation

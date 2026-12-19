@@ -772,11 +772,7 @@ fn sync_layout_inner() {
     if flush_changes() {
         FLUSHED_BY_SYNC.with(|c| c.set(true));
     }
-    let laid_out = render::layout_count();
-    f();
-    if render::layout_count() != laid_out {
-        containers::settle(f);
-    }
+    containers::layout(f);
     IN_SYNC_LAYOUT.with(|c| c.set(false));
 }
 

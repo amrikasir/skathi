@@ -1169,7 +1169,16 @@ fn watch_closes(cx: &mut App) {
                 }
                 if let Some(h) = handle_of(owner, cx) {
                     cx.defer(move |cx| {
-                        let _ = h.update(cx, |_, window, cx| dismiss(window, cx));
+                        let _ = h.update(cx, |_, window, cx| {
+                            // Wayland dismisses popups when another toplevel activates. A quiet
+                            // owner keeps keyboard focus and can remap its still-open widget.
+                            #[cfg(target_os = "linux")]
+                            if window.vn_assumes_focus_in_background() {
+                                window.refresh();
+                                return;
+                            }
+                            dismiss(window, cx)
+                        });
                     });
                 }
             }

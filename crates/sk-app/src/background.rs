@@ -269,8 +269,13 @@ fn wave(window: &mut gpui::Window, cx: &mut App) {
         );
     }
     WAVES.with(|w| w.set(w.get() + 1));
+    // While presentation stalls, a tick can replay a scene between two native frame callbacks.
+    #[cfg(sk_devtools)]
+    crate::devtools::trace::pump_start();
     crate::js_wave(window, cx, crate::Wave::Background);
     crate::after_wave(window, cx);
+    #[cfg(sk_devtools)]
+    crate::devtools::trace::pump_done();
     let now = Instant::now();
     AUDIBLE.with(|a| a.set(false));
     let js = sk_runtime::JsRuntime::try_with(|rt| {

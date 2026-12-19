@@ -756,16 +756,12 @@ impl WaylandWindowState {
             || self.background_appearance != WindowBackgroundAppearance::Opaque
     }
 
-    fn update_subpixel_layout(&mut self) {
+    fn has_bgr_subpixels(&self) -> bool {
         use wayland_client::protocol::wl_output::Subpixel;
-        let is_bgr = self
-            .display
+        self.display
             .as_ref()
             .and_then(|(_, output)| output.subpixel)
-            .is_some_and(|s| s == Subpixel::HorizontalBgr);
-        if let Some(renderer) = &mut self.renderer {
-            renderer.set_subpixel_layout(is_bgr);
-        }
+            .is_some_and(|s| s == Subpixel::HorizontalBgr)
     }
 
     pub fn primary_output_scale(&mut self) -> i32 {
@@ -1389,7 +1385,6 @@ impl WaylandWindowStatePtr {
     pub fn handle_fractional_scale_event(&self, event: wp_fractional_scale_v1::Event) {
         if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
             self.rescale(scale as f32 / 120.0);
-            self.request_redraw();
         }
     }
 
@@ -1620,47 +1615,9 @@ impl WaylandWindowStatePtr {
                 };
 
                 state.outputs.insert(id, output.clone());
-
-                let previous_display = state.display.as_ref().map(|(id, _)| id.clone());
-                let scale = state.primary_output_scale();
-                let display_changed =
-                    state.display.as_ref().map(|(id, _)| id) != previous_display.as_ref();
-                state.update_subpixel_layout();
-
-                // We use `PreferredBufferScale` instead to set the scale if it's available
-                if state.surface.version() < wl_surface::EVT_PREFERRED_BUFFER_SCALE_SINCE {
-                    state.surface.set_buffer_scale(scale);
-                    drop(state);
-                    self.rescale(scale as f32);
-                } else {
-                    drop(state);
-                }
-                if display_changed {
-                    self.report_display_changed();
-                }
-                self.request_redraw();
             }
             wl_surface::Event::Leave { output } => {
                 state.outputs.remove(&output.id());
-
-                let previous_display = state.display.as_ref().map(|(id, _)| id.clone());
-                let scale = state.primary_output_scale();
-                let display_changed =
-                    state.display.as_ref().map(|(id, _)| id) != previous_display.as_ref();
-                state.update_subpixel_layout();
-
-                // We use `PreferredBufferScale` instead to set the scale if it's available
-                if state.surface.version() < wl_surface::EVT_PREFERRED_BUFFER_SCALE_SINCE {
-                    state.surface.set_buffer_scale(scale);
-                    drop(state);
-                    self.rescale(scale as f32);
-                } else {
-                    drop(state);
-                }
-                if display_changed {
-                    self.report_display_changed();
-                }
-                self.request_redraw();
             }
             wl_surface::Event::PreferredBufferScale { factor } => {
                 // We use `WpFractionalScale` instead to set the scale if it's available
@@ -1668,10 +1625,34 @@ impl WaylandWindowStatePtr {
                     state.surface.set_buffer_scale(factor);
                     drop(state);
                     self.rescale(factor as f32);
-                    self.request_redraw();
                 }
+                return;
             }
-            _ => {}
+            _ => return,
+        }
+
+        let previous_display = state.display.as_ref().map(|(id, _)| id.clone());
+        let scale = state.primary_output_scale();
+        let display_changed = state.display.as_ref().map(|(id, _)| id) != previous_display.as_ref();
+        let is_bgr = state.has_bgr_subpixels();
+        if let Some(renderer) = &mut state.renderer {
+            renderer.set_subpixel_layout(is_bgr);
+        }
+        let use_output_scale =
+            state.surface.version() < wl_surface::EVT_PREFERRED_BUFFER_SCALE_SINCE;
+        if use_output_scale {
+            state.surface.set_buffer_scale(scale);
+        }
+        drop(state);
+        if use_output_scale {
+            self.rescale(scale as f32);
+        }
+        if display_changed {
+            self.report_display_changed();
+            // The first enter can arrive after presentation. The renderer already uses RGB.
+            if previous_display.is_some() || is_bgr {
+                self.request_redraw();
+            }
         }
     }
 
@@ -1764,7 +1745,10 @@ impl WaylandWindowStatePtr {
     }
 
     pub fn rescale(&self, scale: f32) {
-        self.set_size_and_scale(None, Some(scale));
+        if self.state.borrow().scale != scale {
+            self.set_size_and_scale(None, Some(scale));
+            self.request_redraw();
+        }
     }
 
     pub fn close(&self) {
