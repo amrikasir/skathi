@@ -363,6 +363,14 @@ pub(super) fn forget_device() {
     lock(&GPU).take();
 }
 
+#[cfg(feature = "webgpu")]
+pub(super) fn check_generation(generation: u64) -> Result<(), SurfaceError> {
+    if gpu_for_frame()?.generation != generation {
+        return Err(SurfaceError::DeviceChanged);
+    }
+    Ok(())
+}
+
 pub(crate) struct Device(Arc<Gpu>);
 
 impl Device {
@@ -1252,6 +1260,127 @@ mod tests {
                 Arc::new(Renderer { device, queue })
             })
             .clone()
+    }
+
+    #[cfg(feature = "webgpu")]
+    #[derive(Debug)]
+    struct Unpainted;
+
+    #[cfg(feature = "webgpu")]
+    // SAFETY: this frame never lends a native resource.
+    unsafe impl sk_runtime::redjs_webgpu::canvas::NativeFrame for Unpainted {
+        fn copy_d3d11(&self, _: &mut dyn FnMut(*mut c_void) -> bool) -> Result<bool, String> {
+            Ok(false)
+        }
+    }
+
+    #[cfg(feature = "webgpu")]
+    #[test]
+    fn a_stale_native_generation_cannot_replace_the_current_frame() {
+        let _renderer = renderer();
+        let s = surface("tests:native-generation");
+        let generation = s.d3d12_device().unwrap().generation();
+        let current = Arc::new(Unpainted);
+        let frame = s
+            .present_native_bgra((8, 8), generation, current.clone())
+            .unwrap();
+        assert_eq!(
+            s.present_native_bgra((16, 16), generation - 1, Arc::new(Unpainted)),
+            Err(SurfaceError::DeviceChanged)
+        );
+        assert_eq!(s.lock_state().frame_id, frame);
+        assert_eq!(Arc::strong_count(&current), 2);
+        s.device_lost();
+        assert_eq!(Arc::strong_count(&current), 1);
+        assert!(s.lock_state().frame.is_none());
+    }
+
+    #[cfg(feature = "webgpu")]
+    #[test]
+    fn only_a_successful_native_write_advances_feedback_and_pins_the_frame() {
+        use crate::surface::{feedback, FrameDropReason, FrameEvent};
+        let _page = crate::surface::tests::page_lock();
+        let _renderer = renderer();
+        let s = surface("tests:native-feedback");
+        let generation = s.d3d12_device().unwrap().generation();
+        s.lock_state().info.visible = true;
+        let (send, receive) = std::sync::mpsc::channel();
+        let _watch = s.on_frame(move |event| send.send(event).unwrap());
+        let first = s.present_bgra(&[0; 4], 1, 1, 4).unwrap();
+        let next = s
+            .present_native_bgra((1, 1), generation, Arc::new(Unpainted))
+            .unwrap();
+        let seq = s.lock_state().seq;
+        let window = u64::MAX - 1;
+        {
+            let mut state = s.lock_state();
+            assert_eq!(state.settled, first);
+            assert_eq!(
+                state.write_native(seq - 1, Some(window), || Ok(())),
+                Ok(None)
+            );
+            let refused = state.write_native::<()>(seq, Some(window), || Err("refused".into()));
+            assert!(refused.is_err());
+            assert_eq!(state.settled, first);
+        }
+        feedback::deliver();
+        assert!(receive.try_recv().is_err());
+        assert_eq!(
+            s.lock_state().write_native(seq, Some(window), || Ok(())),
+            Ok(Some(()))
+        );
+        assert_eq!(s.lock_state().settled, next);
+        s.clear();
+        feedback::deliver();
+        let dropped = |frame| FrameEvent::Dropped {
+            frame,
+            reason: FrameDropReason::Superseded,
+        };
+        assert_eq!(receive.try_recv().unwrap(), dropped(first));
+        assert!(
+            receive.try_recv().is_err(),
+            "the tick still holds the accepted write"
+        );
+        feedback::with(|t| t.carry(window, Default::default()));
+        feedback::deliver();
+        assert_eq!(receive.try_recv().unwrap(), dropped(next));
+        feedback::with(|t| t.window_closed(window));
+        s.lock_state().info.visible = false;
+    }
+
+    #[cfg(feature = "webgpu")]
+    #[test]
+    fn hidden_native_frames_report_their_ids_and_keep_only_the_latest_lease() {
+        use crate::surface::{feedback, FrameDropReason, FrameEvent};
+        let _renderer = renderer();
+        let s = surface("tests:native-hidden");
+        let generation = s.d3d12_device().unwrap().generation();
+        let (send, receive) = std::sync::mpsc::channel();
+        let _watch = s.on_frame(move |event| send.send(event).unwrap());
+        let first = Arc::new(Unpainted);
+        let last = Arc::new(Unpainted);
+        let a = s
+            .present_native_bgra((8, 8), generation, first.clone())
+            .unwrap();
+        let b = s
+            .present_native_bgra((16, 16), generation, last.clone())
+            .unwrap();
+        feedback::deliver();
+        assert!(b > a);
+        for frame in [a, b] {
+            assert_eq!(
+                receive.try_recv().unwrap(),
+                FrameEvent::Dropped {
+                    frame,
+                    reason: FrameDropReason::Hidden
+                }
+            );
+        }
+        assert_eq!(s.stats().shown, 0);
+        assert_eq!(Arc::strong_count(&first), 1);
+        assert_eq!(Arc::strong_count(&last), 2);
+        s.clear();
+        assert_eq!(Arc::strong_count(&last), 1);
     }
 
     /// A texture the CPU writes, as a producer's finished frame.

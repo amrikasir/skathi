@@ -129,14 +129,11 @@ impl HostState {
             .generation
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if let Some(context) = current.context.upgrade() {
+        if let Some(context) = current.context.upgrade().filter(|c| c.loss().is_none()) {
             if options.force_fallback_adapter
                 && context.adapter.get_info().device_type != wgpu::DeviceType::Cpu
             {
                 return Ok(None);
-            }
-            if let Some(loss) = context.loss() {
-                anyhow::bail!("Shared GPU generation is lost: {}", loss.message);
             }
             ensure_generation(current.number, &context)?;
             return Ok(Some(Adapter {
@@ -147,6 +144,10 @@ impl HostState {
         let physical = unsafe { ID3D12Device::from_raw_borrowed(&renderer.device) }
             .context("Renderer returned an invalid D3D12 device")?
             .clone();
+        // A logical context can be lost before the renderer publishes a new generation.
+        // SAFETY: the renderer lease keeps the device alive during the query.
+        unsafe { physical.GetDeviceRemovedReason() }
+            .context("The renderer's D3D12 device was removed")?;
         let wanted_luid = unsafe { physical.GetAdapterLuid() };
         let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
         descriptor.backends = wgpu::Backends::DX12;
@@ -247,6 +248,29 @@ fn generation_changed(number: u64) {
     if let Some(state) = STATE.get() {
         state.retire(number);
     }
+}
+
+pub(crate) fn shared_context() -> Result<(u64, Arc<Context>), sk_tree::surface::SurfaceError> {
+    use sk_tree::surface::SurfaceError;
+    if !super::shared_device_enabled(std::env::var("SK_GPU_SHARED").ok().as_deref()) {
+        return Err(SurfaceError::NotSupported(
+            "shared WebGPU is disabled, unset SK_GPU_SHARED=0 before starting the host",
+        ));
+    }
+    let state = STATE.get().ok_or_else(|| {
+        SurfaceError::NoDevice("request the shared context after the first window has drawn".into())
+    })?;
+    let context = state
+        .request_adapter(AdapterOptions::default())
+        .map_err(|e| SurfaceError::NoDevice(format!("{e}. Retry when the renderer is ready")))?
+        .and_then(|adapter| adapter.shared)
+        .ok_or(SurfaceError::NotSupported(
+            "no WebGPU adapter matches the renderer, use present_bgra",
+        ))?;
+    let generation = state
+        .current_generation(&context)
+        .ok_or(SurfaceError::DeviceChanged)?;
+    Ok((generation, context))
 }
 
 pub(crate) fn device_removed() {
