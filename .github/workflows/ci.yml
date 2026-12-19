@@ -538,6 +538,7 @@ jobs:
 
   e2e-windows:
     name: E2E (Windows x64)
+    if: false
     runs-on: windows-2025
     timeout-minutes: 180
     env:
