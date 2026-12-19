@@ -214,8 +214,9 @@ test("drawer shares logs, evaluation history and $0 completion with Console", as
 test("console input runs on Enter, breaks lines on Shift+Enter and walks history with real keystrokes", async () => {
   const press = (key: string) => ui.action("keystroke", { key });
   await ui.key("ctrl+2");
+  await ui.type("replace me");
   await press("ctrl+a");
-  await ui.type("6 *");
+  expect((await ui.type("6 *")).input).toBe("6 *");
   await press("shift+enter");
   await ui.wait((s) => s.input === "6 *\n");
   await ui.type("7");

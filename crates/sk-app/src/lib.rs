@@ -1123,6 +1123,7 @@ fn run_host(standalone: bool) {
     #[cfg(sk_devtools)]
     if args.host.devtools {
         inspector::start_timing(process_ns, args.host.devtools_open_ns);
+        install_logger();
         inspector::run();
         return;
     }

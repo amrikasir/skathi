@@ -215,7 +215,7 @@ impl Inspector {
                             .replace("cmd+", "ctrl+");
                         if action == "keystroke" || !self.key(&key, w, cx) {
                             let key = gpui::Keystroke::parse_with_os(
-                                &key.replace('+', "-"),
+                                &key.replace("ctrl+", "secondary+").replace('+', "-"),
                                 cx.platform_info().os,
                             )
                             .map_err(|_| format!("Invalid key {key}"))?;
