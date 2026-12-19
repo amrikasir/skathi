@@ -533,10 +533,7 @@ pub(crate) fn ensure_root_focus(window: &mut Window, cx: &mut App) {
     if window.focused(cx).is_some() {
         return;
     }
-    let root = match windows::root_of(windows::key(window)) {
-        0 => tree::read_tree(|t| t.root),
-        popped => popped,
-    };
+    let root = window_root(windows::key(window));
     if root == 0 {
         return;
     }
@@ -1365,6 +1362,8 @@ fn watch_focus<V: 'static>(
     }
     let sub = cx.on_focus_lost(window, |_, window, cx| {
         focus_transition(0, window, cx);
+        // A key can trigger this draw and needs a dispatch path before the next frame tick.
+        ensure_root_focus(window, cx);
     });
     windows::of(k, |w| w.focus_lost = Some(sub));
 }
@@ -4784,6 +4783,15 @@ pub(crate) fn claim_key_event(window: &Window) -> bool {
     })
 }
 
+pub(super) fn key_target(k: WinKey, target: u32) -> u32 {
+    // The last frame can still hold the focus handle of a node removed by a transition.
+    if tree::read_tree(|t| reaches_painted_root(t, target)) {
+        target
+    } else {
+        window_root(k)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn bind_events<E, V>(
     mut e: E,
@@ -7141,6 +7149,27 @@ mod tests {
             assert_eq!(text.color, Some(gpui::white()));
             assert_eq!(inherited.case, Some(sk_css::TextTransform::Uppercase));
         });
+    }
+
+    #[test]
+    fn a_key_after_a_focused_menu_closes_targets_its_window_root() {
+        let (root, popout, menu, button) = with_tree(|t| {
+            let root = t.create_root();
+            let div = t.intern("div");
+            let tag = t.intern("button");
+            let popout = t.create_element(div);
+            let menu = t.create_element(div);
+            let button = t.create_element(tag);
+            t.insert(popout, root, 0);
+            t.insert(menu, popout, 0);
+            t.insert(button, menu, 0);
+            (root, popout, menu, button)
+        });
+        windows::set_painted_root(2, popout);
+        assert_eq!(key_target(2, button), button);
+        with_tree(|t| t.remove(menu));
+        assert_eq!(key_target(2, button), popout);
+        assert_eq!(key_target(1, button), root);
     }
 
     #[test]

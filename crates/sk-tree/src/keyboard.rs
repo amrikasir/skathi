@@ -148,7 +148,9 @@ impl Keyboard {
         window: &mut gpui::Window,
         cx: &mut gpui::App,
     ) -> bool {
+        let k = crate::windows::key(window);
         crate::render::js_wave_app(window, cx, || {
+            let target = crate::render::key_target(k, target);
             let code = sk_runtime::JsRuntime::try_with(|rt| rt.ctx().string(&self.code));
             crate::dispatch_event_with(target, event, &self.payload(), code)
         })

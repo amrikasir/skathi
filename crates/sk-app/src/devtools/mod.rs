@@ -2428,9 +2428,7 @@ fn cmd_mouse(
         ..Default::default()
     };
     let done = in_window(host, node, |window, app| {
-        if cfg!(windows) {
-            window.vn_pointer_control().drive(connection);
-        }
+        window.vn_pointer_control().drive(connection);
         for input in mouse_inputs(kind, button, position, modifiers, &extras) {
             window.dispatch_event(input, app);
         }
@@ -2704,9 +2702,7 @@ fn cmd_wheel(
     }
     let position = gpui::Point::new(gpui::px(point.0), gpui::px(point.1));
     let wheel = |window: &mut Window, app: &mut App| {
-        if cfg!(windows) {
-            window.vn_pointer_control().drive(connection);
-        }
+        window.vn_pointer_control().drive(connection);
         window.dispatch_event(
             gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
                 position,
