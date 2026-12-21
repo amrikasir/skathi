@@ -84,8 +84,10 @@ mod native_views;
 const WINDOW_STATE_IVAR: &CStr = c"windowState";
 mod player_chrome;
 mod resize_drag;
+mod scroll_resample;
 
 mod surface_pacing;
+pub(crate) use surface_pacing::host_ns;
 
 static RESTORES_WORKSPACE_AT_LAUNCH_DEFAULT: Once = Once::new();
 
@@ -795,6 +797,9 @@ struct MacWindowState {
     cursor_visible: Arc<AtomicBool>,
     pointer_locked: bool,
     pointer_motion: Option<Point<Pixels>>,
+    /// vue-native: precise scrolling waiting for the next frame, and its latest event.
+    scroll_resampler: scroll_resample::ScrollResampler,
+    pending_scroll: Option<gpui::ScrollEvent>,
     frame_source: FrameSource,
     surface_waker: Option<gpui::SurfaceFrameWaker>,
     surface_invalidator: Option<Box<dyn Fn()>>,
@@ -1086,6 +1091,77 @@ impl MacWindowState {
         let window = self.native_window();
         self.on_screen()
             || (self.draws_while_occluded && window.isVisible() && !window.isMiniaturized())
+    }
+
+    /// vue-native: whether what is held has to be sent before `event`. A plain pointer move only
+    /// takes the held scrolling along.
+    fn event_ends_held_scroll(&mut self, event: &PlatformInput) -> bool {
+        let Some(held) = &mut self.pending_scroll else {
+            return false;
+        };
+        match event {
+            PlatformInput::Scroll(scroll) => {
+                scroll.touch_phase == gpui::TouchPhase::Started
+                    || scroll.modifiers != held.modifiers
+                    || !matches!(scroll.delta, gpui::ScrollDelta::Pixels(_))
+            }
+            PlatformInput::MouseMove(moved) if moved.modifiers == held.modifiers => {
+                held.position = moved.position;
+                false
+            }
+            PlatformInput::MousePressure(_) => false,
+            _ => true,
+        }
+    }
+
+    /// vue-native: keeps a precise scroll event's movement for the next frame ([`scroll_resample`]);
+    /// returns whether the event is taken. One that begins or ends the fingers' part goes on at
+    /// once, and so does every event of a window that draws no frames.
+    fn hold_scroll(&mut self, event: &mut gpui::ScrollEvent, native_event: *mut AnyObject) -> bool {
+        let gpui::ScrollDelta::Pixels(delta) = event.delta else {
+            return false;
+        };
+        if event.touch_phase == gpui::TouchPhase::Started || !self.draws() {
+            self.scroll_resampler.reset();
+            return false;
+        }
+        // SAFETY: AppKit's live scroll event, which answers both.
+        let (sent, momentum): (f64, usize) = unsafe {
+            (
+                msg_send![native_event, timestamp],
+                msg_send![native_event, momentumPhase],
+            )
+        };
+        let now = media_time();
+        let sent = if (0. ..=0.1).contains(&(now - sent)) {
+            sent
+        } else {
+            now
+        };
+        let delta = [f64::from(delta.x), f64::from(delta.y)];
+        self.scroll_resampler.push(sent, delta, momentum != 0);
+        const MOMENTUM_ENDED: usize = 1 << 3;
+        if momentum & MOMENTUM_ENDED != 0 {
+            self.scroll_resampler.end();
+        }
+        self.pending_scroll = Some(gpui::ScrollEvent {
+            touch_phase: gpui::TouchPhase::Moved,
+            ..event.clone()
+        });
+        self.wake_frame_source();
+        if event.touch_phase == gpui::TouchPhase::Ended {
+            event.delta = gpui::ScrollDelta::Pixels(Point::default());
+            return false;
+        }
+        true
+    }
+
+    fn wake_frame_source(&self) {
+        match &self.frame_source {
+            FrameSource::Metal(frames) => frames.wake(),
+            FrameSource::View(frames) => frames.wake(),
+            FrameSource::DisplayLink(_) => {}
+        }
     }
 
     fn start_display_link(&mut self, window_state: &Rc<Mutex<MacWindowState>>) {
@@ -1425,6 +1501,8 @@ impl MacWindow {
                 cursor_visible,
                 pointer_locked: false,
                 pointer_motion: None,
+                scroll_resampler: Default::default(),
+                pending_scroll: None,
                 frame_source: match &metal_frames {
                     Some(metal_frames) => FrameSource::Metal(metal_frames.clone()),
                     None => FrameSource::DisplayLink(None),
@@ -4065,6 +4143,9 @@ extern "C" fn handle_key_event(
     let Some(event) = event else {
         return Bool::NO;
     };
+    drop(lock);
+    finish_held_scroll(&window_state);
+    lock = window_state.lock();
 
     let run_callback = |event: PlatformInput| -> Bool {
         let mut callback = window_state.as_ref().lock().event_callback.take();
@@ -4261,6 +4342,11 @@ extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_event: *mut Any
     }
 
     if let Some(mut event) = event {
+        if lock.event_ends_held_scroll(&event) {
+            drop(lock);
+            finish_held_scroll(&window_state);
+            lock = window_state.lock();
+        }
         // AppKit unhides the cursor on the next mouse movement; mirror that here.
         if matches!(
             event,
@@ -4408,6 +4494,12 @@ extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_event: *mut Any
             }
 
             _ => {}
+        }
+
+        if let PlatformInput::Scroll(scroll) = &mut event
+            && lock.hold_scroll(scroll, native_event)
+        {
+            return;
         }
 
         let event = unsafe { crate::events::with_pen(native_event, event) };
@@ -5435,9 +5527,74 @@ fn follow_moved_view(window_state: &Rc<Mutex<MacWindowState>>) {
     );
 }
 
+/// vue-native: scrolls by what the frame shown for `frame_at` owes ([`scroll_resample`]).
+fn dispatch_held_scroll(window_state: &Rc<Mutex<MacWindowState>>, frame_at: Option<f64>) {
+    let Some(mut lock) = live_state(window_state) else {
+        return;
+    };
+    if !lock.scroll_resampler.is_active() || lock.event_callback.is_none() {
+        return;
+    }
+    let now = media_time();
+    let frame_at = frame_at
+        .filter(|at| (0. ..=0.05).contains(&(now - at)))
+        .unwrap_or(now);
+    let scale = f64::from(lock.scale_factor());
+    let step = lock.scroll_resampler.step(frame_at, scale);
+    if lock.scroll_resampler.is_active() {
+        lock.wake_frame_source();
+    }
+    send_held_scroll(window_state, lock, step);
+}
+
+fn send_held_scroll(
+    window_state: &Rc<Mutex<MacWindowState>>,
+    mut lock: MutexGuard<'_, MacWindowState>,
+    [x, y]: [f64; 2],
+) {
+    if x == 0. && y == 0. {
+        return;
+    }
+    let Some(mut event) = lock.pending_scroll.clone() else {
+        return;
+    };
+    event.delta = gpui::ScrollDelta::Pixels(point(px(x as f32), px(y as f32)));
+    let Some(mut callback) = lock.event_callback.take() else {
+        return;
+    };
+    drop(lock);
+    callback(PlatformInput::Scroll(event));
+    window_state.lock().event_callback = Some(callback);
+}
+
+/// vue-native: sends what is held at once, so that input after it finds it done and scrolling
+/// never brings back an older pointer or modifier state.
+fn finish_held_scroll(window_state: &Rc<Mutex<MacWindowState>>) {
+    let mut lock = window_state.lock();
+    if !lock.scroll_resampler.is_active() || lock.event_callback.is_none() {
+        return;
+    }
+    let step = lock.scroll_resampler.finish();
+    send_held_scroll(window_state, lock, step);
+}
+
+/// Seconds of the clock `NSEvent.timestamp` and a display link's timestamps are on.
+fn media_time() -> f64 {
+    host_ns() as f64 / 1e9
+}
+
 extern "C" fn step(view: *mut c_void) {
     let view = view as *mut AnyObject;
     let window_state = unsafe { get_window_state(&*view) };
+    let frame_at = live_state(&window_state).and_then(|lock| {
+        match &lock.frame_source {
+            FrameSource::DisplayLink(source) => source.as_ref(),
+            FrameSource::Metal(_) => lock.occluded_frames.as_ref(),
+            _ => None,
+        }?
+        .frame_at()
+    });
+    dispatch_held_scroll(&window_state, frame_at);
     let Some(mut lock) = live_state(&window_state) else {
         return;
     };
@@ -5508,6 +5665,7 @@ fn metal_frame(
     update: &objc2_quartz_core::CAMetalDisplayLinkUpdate,
 ) {
     let signal_at = PlatformFrameSignal::capture(gpui::scheduler::Instant::now);
+    dispatch_held_scroll(window_state, None);
     let Some(mut lock) = live_state(window_state) else {
         return;
     };
@@ -5548,6 +5706,9 @@ fn metal_frame(
         return;
     }
     lock.request_frame_callback = Some(callback);
+    if lock.scroll_resampler.is_active() {
+        metal_frames.wake();
+    }
     metal_frames.end_frame(used_drawable);
     drop(lock);
     native_views::check_pointer_after_frame(window_state);
@@ -5556,6 +5717,7 @@ fn metal_frame(
 
 fn display_link_frame(window_state: &Rc<Mutex<MacWindowState>>) {
     let signal_at = PlatformFrameSignal::capture(gpui::scheduler::Instant::now);
+    dispatch_held_scroll(window_state, None);
     let Some(mut lock) = live_state(window_state) else {
         return;
     };
@@ -5581,6 +5743,9 @@ fn display_link_frame(window_state: &Rc<Mutex<MacWindowState>>) {
     });
     if let Some(mut lock) = live_state(window_state) {
         lock.request_frame_callback = Some(callback);
+        if lock.scroll_resampler.is_active() {
+            frames.wake();
+        }
     }
     frames.end_frame();
     native_views::check_pointer_after_frame(window_state);
