@@ -1405,6 +1405,8 @@ pub struct Engine {
     keyframes: std::collections::HashMap<Box<str>, Vec<KeyframesBlock>>,
     haptic_patterns:
         std::collections::HashMap<String, Vec<(Option<u32>, Rc<haptics::Pattern>, u16)>>,
+    position_tries:
+        std::collections::HashMap<anchor::Name, Vec<(Option<u32>, anchor::TryRule, u16)>>,
     properties: Vec<(Option<u32>, Rc<Registration>)>,
     reset_blocks: Vec<std::ops::Range<u32>>,
     active: std::cell::RefCell<Option<(Env, Rc<registered::Registry>)>>,
@@ -1840,6 +1842,7 @@ impl Engine {
             let previous = order.ranks(before).to_vec();
             previous != &*order.ranks(after)
         }) || self.properties.iter().any(|(c, _)| flipped(*c))
+            || self.position_tries.values().flatten().any(|b| flipped(b.0))
         {
             return None;
         }
@@ -1918,6 +1921,7 @@ impl Engine {
             state_custom: false,
             keyframes: std::collections::HashMap::new(),
             haptic_patterns: Default::default(),
+            position_tries: Default::default(),
             properties: Vec::new(),
             reset_blocks: Vec::new(),
             active: Default::default(),
@@ -1978,6 +1982,9 @@ impl Engine {
                 for b in list {
                     b.2 = rank(b.2);
                 }
+            }
+            for b in engine.position_tries.values_mut().flatten() {
+                b.2 = rank(b.2);
             }
             for (_, reg) in &mut engine.properties {
                 Rc::make_mut(reg).layer = rank(reg.layer);
@@ -2199,6 +2206,38 @@ impl Engine {
             })
             .max_by_key(|e| layers::priority(order.as_deref().unwrap_or_default(), e.layer))
             .map(|e| e.block.clone())
+    }
+
+    fn resolve_position_options(
+        &self,
+        x: &mut Extras,
+        vars: &Vars,
+        env: &Env,
+        diagnostics: &mut Vec<String>,
+    ) {
+        if x.anchor.is_some() {
+            anchor::resolve_options(x, &mut |name| {
+                self.position_try(name, vars, env, diagnostics)
+            });
+        }
+    }
+
+    fn position_try(
+        &self,
+        name: &str,
+        vars: &Vars,
+        env: &Env,
+        diagnostics: &mut Vec<String>,
+    ) -> Option<Rc<anchor::Patch>> {
+        let order = self.layers.ranks(env);
+        self.position_tries
+            .get(name)?
+            .iter()
+            .filter(|(condition, _, _)| {
+                condition.is_none_or(|c| self.conditions[c as usize].eval(env))
+            })
+            .max_by_key(|e| layers::priority(order.as_deref().unwrap_or_default(), e.2))
+            .map(|(_, rule, _)| rule.patch(vars, env, diagnostics))
     }
 
     pub fn haptic_pattern(&self, name: &str, env: &Env) -> Option<Rc<haptics::Pattern>> {
@@ -2530,6 +2569,21 @@ impl Engine {
                             .or_default()
                             .push((condition, pat, layer)),
                         Err(message) => mapper::once(&mut self.diagnostics, message),
+                    }
+                    continue;
+                }
+                CssRule::PositionTry(_) => {
+                    use lightningcss::traits::ToCss as _;
+                    let css = rule.to_css_string(Default::default()).unwrap_or_default();
+                    let (parsed, viewport) = noting_viewport_units(|| {
+                        anchor::TryRule::parse(&css, &mut self.diagnostics)
+                    });
+                    self.viewport_unkept |= viewport;
+                    if let Some((name, rule)) = parsed {
+                        self.position_tries
+                            .entry(name)
+                            .or_default()
+                            .push((condition, rule, layer));
                     }
                     continue;
                 }
@@ -4278,10 +4332,12 @@ impl Engine {
                 .for_each(|rung| anchor::settle(rung, &extras));
             });
         }
-        let pseudo_box = |(mut style, mut extras): (StyleRefinement, Extras)| {
+        self.resolve_position_options(&mut extras, &vars, env, diagnostics);
+        let mut pseudo_box = |(mut style, mut extras): (StyleRefinement, Extras)| {
             let content = extras.content.clone()?;
             mapper::compute_overflow(&mut style, &mut extras);
             drop_static_insets(&mut style, &extras);
+            self.resolve_position_options(&mut extras, &vars, env, diagnostics);
             Some(Rc::new(PseudoBox {
                 content,
                 style: Rc::new(style),
@@ -4368,8 +4424,8 @@ impl Engine {
                 }
             },
             extras,
-            before: before.and_then(pseudo_box),
-            after: after.and_then(pseudo_box),
+            before: before.and_then(&mut pseudo_box),
+            after: after.and_then(&mut pseudo_box),
             placeholder: placeholder.map(|p| Rc::new(p.0)),
             selection: selection.map(|p| Rc::new(p.0)),
             marker: parts[0].take().map(|p| Rc::new(p.0)),
