@@ -187,6 +187,10 @@ pub const COMPUTED_PROPERTIES: &[&str] = &[
     "border-width",
     "border-style",
     "top",
+    "anchor-name",
+    "anchor-scope",
+    "position-anchor",
+    "position-area",
     "right",
     "bottom",
     "left",
@@ -329,7 +333,14 @@ pub(crate) fn computed_for(id: u32, name: &str, pseudo: &str) -> Option<String> 
     if matches!(
         name,
         "width" | "height" | "top" | "bottom" | "left" | "right" | "inset" | "transform-origin"
-    ) {
+    ) || (["margin", "min-", "max-"]
+        .iter()
+        .any(|p| name.starts_with(p))
+        && tree::read_tree(|t| {
+            let computed = t.node(id).and_then(|n| n.computed.as_ref());
+            computed.is_some_and(|cs| cs.extras.anchor.is_some())
+        }))
+    {
         current_bounds(id);
     }
     tree::read_tree(|t| {
@@ -479,6 +490,57 @@ fn computed_in(t: &Tree, id: u32, name: &str) -> Option<String> {
     computed_with(t, id, name, cs, false)
 }
 
+/// Used px of the lengths a box takes from its anchors, and its `anchor-center`.
+fn anchored_value(
+    id: u32,
+    name: &str,
+    cs: &sk_css::ComputedStates,
+    pseudo: bool,
+) -> Option<String> {
+    use sk_css::anchor::{alignment_css, is_pending, Field};
+    match name {
+        "align-self" => return alignment_css(cs.extras.align_self).map(str::to_owned),
+        "justify-self" => return alignment_css(cs.extras.justify_self).map(str::to_owned),
+        _ => {}
+    }
+    if cs.extras.anchor.is_none() && !crate::anchor::was_placed(id) {
+        return None;
+    }
+    let field = match name {
+        "top" => Field::Top,
+        "right" => Field::Right,
+        "bottom" => Field::Bottom,
+        "left" => Field::Left,
+        "margin-top" => Field::MarginTop,
+        "margin-right" => Field::MarginRight,
+        "margin-bottom" => Field::MarginBottom,
+        "margin-left" => Field::MarginLeft,
+        "min-width" => Field::MinWidth,
+        "min-height" => Field::MinHeight,
+        "max-width" => Field::MaxWidth,
+        "max-height" => Field::MaxHeight,
+        _ => return None,
+    };
+    if field.is_size_bound() && !pseudo {
+        let now = std::time::Instant::now();
+        let running = tree::animation_overlay(id, &cs.base, now);
+        if running.is_some_and(|style| field.of(&style).is_some()) {
+            return None;
+        }
+    }
+    let used = crate::anchor::used(id, field).filter(|_| !pseudo);
+    if used.is_none() && is_pending(field.of(&cs.base)) {
+        return Some(
+            match field {
+                Field::MaxWidth | Field::MaxHeight => "none",
+                _ => "auto",
+            }
+            .into(),
+        );
+    }
+    used.map(|px| format!("{px}px"))
+}
+
 fn computed_with(
     t: &Tree,
     id: u32,
@@ -496,6 +558,14 @@ fn computed_with(
             .as_deref()
             .unwrap_or(&Default::default())
             .css(name);
+    }
+    if let Some(value) = sk_css::anchor::property(name)
+        .and_then(|name| sk_css::anchor::AnchorStyle::css(cs.extras.anchor.as_deref(), name))
+    {
+        return Some(value);
+    }
+    if let Some(value) = anchored_value(id, name, cs, pseudo) {
+        return Some(value);
     }
     let animations = |f: &dyn Fn(&sk_css::AnimationSpec) -> String| {
         cs.animations.iter().map(f).collect::<Vec<_>>().join(", ")

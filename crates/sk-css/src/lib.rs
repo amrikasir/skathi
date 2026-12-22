@@ -8,6 +8,7 @@
 //! - Selectors the matcher cannot run (`:has()`, unflattened nesting, `:nth-child(.. of S)`) panic
 //!   inside parcel_selectors, so they are probed and rejected at compile time with a diagnostic.
 
+pub mod anchor;
 mod animator;
 mod calc_size;
 pub mod catalog;
@@ -952,6 +953,8 @@ struct RuleEntry {
     normal_extras: Extras,
     important_extras: Extras,
     has_extras: [bool; 2],
+    /// A declaration belongs to anchor positioning.
+    anchors: bool,
     normal_custom: Option<Rc<Decls>>,
     important_custom: Option<Rc<Decls>>,
     normal_dynamic: Option<Rc<Decls>>,
@@ -1029,8 +1032,19 @@ impl RuleEntry {
         [c.normal_extras != empty, c.important_extras != empty]
     }
 
+    fn anchors(c: &mapper::Converted) -> bool {
+        [&c.normal_extras, &c.important_extras]
+            .iter()
+            .any(|x| x.anchor.is_some() || x.align_self.is_some() || x.justify_self.is_some())
+            || [&c.normal_dynamic, &c.important_dynamic]
+                .into_iter()
+                .flatten()
+                .any(|decls| decls.iter().any(|(name, v)| anchor::declares(name, v)))
+    }
+
     fn set_declarations(&mut self, c: &mapper::Converted) {
         self.has_extras = Self::has_extras(c);
+        self.anchors = Self::anchors(c);
         self.normal = c.normal.clone();
         self.important = c.important.clone();
         self.normal_transitions = c.normal_transitions.clone();
@@ -2726,6 +2740,7 @@ impl Engine {
                         normal_animation_patch: converted.normal_animation_patch.clone(),
                         important_animation_patch: converted.important_animation_patch.clone(),
                         has_extras: RuleEntry::has_extras(&converted),
+                        anchors: RuleEntry::anchors(&converted),
                         normal_extras: converted.normal_extras.clone(),
                         important_extras: converted.important_extras.clone(),
                         normal_custom: converted.normal_custom.clone(),
@@ -3151,7 +3166,9 @@ impl Engine {
                 );
                 let custom = D::CASCADE_STATE
                     && rule.pseudo.is_none()
-                    && (rule.normal_custom.is_some() || rule.important_custom.is_some());
+                    && (rule.normal_custom.is_some()
+                        || rule.important_custom.is_some()
+                        || rule.anchors);
                 if stateful && (generated || custom) {
                     let watchers = if generated {
                         &mut generated_dependencies
@@ -3794,6 +3811,14 @@ impl Engine {
                 }
                 let radius_inherit = extras.radius_inherit;
                 let svg_before = state_rule.then(|| svg_base(&extras));
+                let anchor_before =
+                    (r.anchors && inactive_custom.contains(&index_of(r))).then(|| {
+                        (
+                            extras.anchor.clone(),
+                            extras.align_self,
+                            extras.justify_self,
+                        )
+                    });
                 if r.has_extras[usize::from(important_pass)] {
                     extras.refine(if important_pass {
                         &r.important_extras
@@ -3807,6 +3832,12 @@ impl Engine {
                 if let Some(before) = svg_before {
                     keep_base_svg_paint(&mut extras, before, diagnostics);
                 }
+                let keep_anchor = |extras: &mut Extras| {
+                    if let Some(before) = &anchor_before {
+                        (extras.anchor, extras.align_self, extras.justify_self) = before.clone();
+                    }
+                };
+                keep_anchor(&mut extras);
                 let half = r.half(important_pass);
                 if half.is_empty() {
                     continue;
@@ -3848,6 +3879,7 @@ impl Engine {
                         keep_base_radius_inherit(&mut extras, radius_inherit, diagnostics);
                     }
                     keep_base_svg_paint(&mut extras, svg_before, diagnostics);
+                    keep_anchor(&mut extras);
                     over_later_buckets!(half, home, need);
                     continue;
                 }
@@ -3906,6 +3938,7 @@ impl Engine {
                 if let Some(before) = svg_before {
                     keep_base_svg_paint(&mut extras, before, diagnostics);
                 }
+                keep_anchor(&mut extras);
                 match rung {
                     None => over_state_buckets!(half),
                     Some(index) => over_later_buckets!(half, Slot::Own(index), need),
@@ -4220,11 +4253,35 @@ impl Engine {
         }
         mapper::compute_overflow(&mut base, &mut extras);
         mapper::apply_size_containment(&mut base, &extras);
-        mapper::drop_static_insets(&mut base, &extras);
+        let in_own_font = |f: &mut dyn FnMut()| {
+            let _line = mapper::LineScope::enter(line_basis, font_size);
+            mapper::with_font_face(&computed_font, || mapper::with_font_basis(font_size, f))
+        };
+        let drop_static_insets = |style: &mut StyleRefinement, extras: &Extras| {
+            if extras.anchor.is_none() {
+                return mapper::drop_static_insets(style, extras);
+            }
+            in_own_font(&mut || mapper::drop_static_insets(style, extras));
+        };
+        drop_static_insets(&mut base, &extras);
+        if extras.anchor.is_some() && base.position != Some(gpui::Position::Absolute) {
+            in_own_font(&mut || {
+                [
+                    &mut hover,
+                    &mut active,
+                    &mut focus,
+                    &mut focus_visible,
+                    &mut focus_within,
+                ]
+                .into_iter()
+                .chain(group.rungs_mut().map(|(_, slot)| &mut slot.1))
+                .for_each(|rung| anchor::settle(rung, &extras));
+            });
+        }
         let pseudo_box = |(mut style, mut extras): (StyleRefinement, Extras)| {
             let content = extras.content.clone()?;
             mapper::compute_overflow(&mut style, &mut extras);
-            mapper::drop_static_insets(&mut style, &extras);
+            drop_static_insets(&mut style, &extras);
             Some(Rc::new(PseudoBox {
                 content,
                 style: Rc::new(style),
@@ -9786,6 +9843,30 @@ mod tests {
             0,
         );
         assert_eq!(s.hover.as_ref().and_then(|r| r.opacity), Some(0.5));
+    }
+
+    #[test]
+    fn a_state_rule_of_a_box_in_flow_takes_its_fallback() {
+        let sheet = ".btn { width: 10px } .btn:hover { width: anchor-size(width, 30px) }";
+        let hover = live_state(sheet, &[2], 0).hover.unwrap();
+        assert_eq!(hover.size.width, Some(gpui::px(30.).into()));
+    }
+
+    #[test]
+    fn a_state_rule_moves_an_anchored_box_only_in_its_state() {
+        let sheet = ".btn { --to: --b; position: absolute; position-area: bottom; top: anchor(--a bottom) }
+            .btn:hover { justify-self: end; align-self: anchor-center; top: anchor(var(--to) bottom) }";
+        let read = |hovered: &[usize]| {
+            let x = live_state(sheet, hovered, 0).extras;
+            let mut names = Vec::new();
+            let value = x.anchor.as_ref().and_then(|a| a.value(anchor::Field::Top));
+            value
+                .unwrap()
+                .each_name(&mut |name| names.push(name.to_string()));
+            (names, x.justify_self.is_some(), x.align_self.is_some())
+        };
+        assert_eq!(read(&[]), (vec!["--a".to_string()], false, false));
+        assert_eq!(read(&[2]), (vec!["--b".to_string()], true, true));
     }
 
     #[test]

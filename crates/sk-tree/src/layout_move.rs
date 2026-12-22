@@ -381,7 +381,8 @@ struct Found {
     scrolled: (f32, f32),
 }
 
-/// Takes scrolling, stickiness and the anchor's own position off `bounds`.
+/// Takes scrolling, stickiness, the shift of a box that follows a scrolled `position-anchor` and the
+/// anchor's own position off `bounds`.
 fn locate(
     t: &Tree,
     state: &State,
@@ -394,7 +395,9 @@ fn locate(
     let mut x = f32::from(bounds.origin.x) - shift.0;
     let mut y = f32::from(bounds.origin.y) - shift.1;
     let mut place = Place::default();
-    let mut scrolled = (0.0, 0.0);
+    let mut scrolled = crate::anchor::shift_of(id);
+    x -= scrolled.0;
+    y -= scrolled.1;
     let mut cur = id;
     for _ in 0..4096 {
         let above = crate::scroll::scroll_parent(t, cur);
@@ -423,8 +426,10 @@ fn locate(
             break;
         }
         let shift = crate::sticky::shift_of(above);
-        x -= shift.0;
-        y -= shift.1;
+        let followed = crate::anchor::shift_of(above);
+        x -= shift.0 + followed.0;
+        y -= shift.1 + followed.1;
+        scrolled = (scrolled.0 + followed.0, scrolled.1 + followed.1);
         cur = above;
     }
     Found {
