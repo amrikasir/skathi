@@ -13,10 +13,10 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 
 use sk_css::timeline::{
-    AnimationTimeline, Declared, Scroller, TimelineAxis, TimelineGeometry, TimelineSample,
-    ViewGeometry, ViewInset,
+    AnimationTimeline, Declared, ScriptTimeline, Scroller, TimelineAxis, TimelineGeometry,
+    TimelineSample, ViewGeometry, ViewInset,
 };
-use sk_css::{Moved, ScrollKey};
+use sk_css::{Attachment, Moved, ScrollKey};
 
 use crate::tree::{self, Tree};
 use crate::{render, scroll, sticky, windows};
@@ -154,6 +154,39 @@ fn resolve(t: &Tree, node: u32, timeline: &AnimationTimeline) -> Option<Source> 
             (owner, Declared::Scroll { axis }) => scroll(owner, axis),
             (owner, Declared::View { axis, inset }) => view_of(t, owner, axis, inset),
         },
+    }
+}
+
+fn source_of(t: &Tree, timeline: &ScriptTimeline) -> Option<Source> {
+    match *timeline {
+        ScriptTimeline::Scroll { source, axis } => t.held_node(source).map(|scroller| Source {
+            scroller,
+            horizontal: axis.horizontal(),
+            subject: None,
+        }),
+        ScriptTimeline::View {
+            subject,
+            axis,
+            inset,
+        } => view_of(t, t.held_node(subject)?, axis, inset),
+    }
+}
+
+/// The scroll container behind a script's timeline.
+pub(crate) fn scroller_of(timeline: &ScriptTimeline) -> Option<u32> {
+    tree::read_tree(|t| source_of(t, timeline)).map(|source| source.scroller)
+}
+
+/// A script's timeline where it is now, after the last layout.
+pub(crate) fn read(timeline: &ScriptTimeline) -> Option<TimelineSample> {
+    let source = tree::read_tree(|t| source_of(t, timeline))?;
+    Some(sample_at(position(&source)?, measure(&source)?))
+}
+
+fn sample_at(position: f64, geometry: TimelineGeometry) -> TimelineSample {
+    TimelineSample {
+        scroll: position.clamp(0.0, geometry.max_scroll),
+        geometry,
     }
 }
 
@@ -356,7 +389,12 @@ fn bind(bindings: &mut Bindings) {
     bindings.list = tree::read_tree(|t| {
         runs.into_iter()
             .map(|(key, timeline)| {
-                let source = resolve(t, key.node, &timeline);
+                let source = match &timeline {
+                    Attachment::Css(timeline) => resolve(t, key.node, timeline),
+                    Attachment::Script(timeline) => timeline
+                        .as_ref()
+                        .and_then(|timeline| source_of(t, timeline)),
+                };
                 let known = known
                     .get(&key.node)
                     .into_iter()
@@ -437,10 +475,7 @@ pub(crate) fn sample() -> bool {
                 let sample = binding
                     .geometry
                     .zip(at)
-                    .map(|(geometry, at)| TimelineSample {
-                        scroll: at.clamp(0.0, geometry.max_scroll),
-                        geometry,
-                    });
+                    .map(|(geometry, at)| sample_at(at, geometry));
                 let moved = tree::sample_scroll(binding.key, sample);
                 (moved != Moved::No).then_some((binding.key.node, moved))
             })
@@ -613,6 +648,36 @@ mod tests {
         with_tree(|t| t.remove(a));
         crate::flush_changes();
         assert!(tree::read_tree(|t| t.timeline_nodes.is_empty()));
+    }
+
+    #[test]
+    fn a_scripts_timeline_does_not_pass_to_a_later_node_with_the_same_id() {
+        let [_, b, c, _] = page(["", "scroll", "", ""], ".scroll { overflow: auto }");
+        let axis = TimelineAxis::Block;
+        let [source, subject] = with_tree(|t| [b, c].map(|id| t.hold_node(id)));
+        let scroll = ScriptTimeline::Scroll { source, axis };
+        let view = ScriptTimeline::View {
+            subject,
+            axis,
+            inset: sk_css::timeline::NO_INSET,
+        };
+        assert_eq!([scroller_of(&scroll), scroller_of(&view)], [Some(b); 2]);
+
+        let root = with_tree(|t| {
+            t.remove(b);
+            t.root
+        });
+        crate::flush_changes();
+        let mut again = with_tree(|t| {
+            let div = t.intern("div");
+            [(); 2].map(|()| t.create_element(div))
+        });
+        with_tree(|t| again.iter().for_each(|&id| t.insert(id, root, 0)));
+        crate::flush_changes();
+        again.sort();
+        assert_eq!(again, [b.min(c), b.max(c)], "the ids are used again");
+        with_tree(|t| again.map(|id| t.hold_node(id)));
+        assert_eq!([scroller_of(&scroll), scroller_of(&view)], [None; 2]);
     }
 
     #[test]

@@ -77,6 +77,7 @@ mod svg;
 mod text_box;
 mod text_control;
 mod timeline;
+mod timeline_js;
 mod toggle;
 mod touch;
 mod touch_gesture;
@@ -651,6 +652,7 @@ pub fn install(rt: &JsRuntime) {
     selection::install(rt);
     pointer::install(rt);
     native_dom::install(rt);
+    timeline_js::install(rt);
     geometry_js::install(rt);
     details::install(rt);
     toggle::install(rt);
