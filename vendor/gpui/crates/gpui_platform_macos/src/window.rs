@@ -82,6 +82,7 @@ use std::{
 mod native_views;
 
 const WINDOW_STATE_IVAR: &CStr = c"windowState";
+pub mod pause;
 mod player_chrome;
 mod resize_drag;
 mod scroll_resample;
@@ -802,6 +803,8 @@ struct MacWindowState {
     scroll_resampler: scroll_resample::ScrollResampler,
     pending_scroll: Option<gpui::ScrollEvent>,
     frame_source: FrameSource,
+    /// A size or scale change waits for the end of a debugger's pause.
+    resize_held: bool,
     surface_waker: Option<gpui::SurfaceFrameWaker>,
     surface_invalidator: Option<Box<dyn Fn()>>,
     draws_while_occluded: bool,
@@ -1551,6 +1554,7 @@ impl MacWindow {
                 document_drag: None,
                 synthetic_drag_counter: 0,
                 replaying_drag: false,
+                resize_held: false,
                 traffic_light_position: titlebar
                     .as_ref()
                     .and_then(|titlebar| titlebar.traffic_light_position),
@@ -4173,6 +4177,9 @@ extern "C" fn handle_key_event(
     native_event: *mut AnyObject,
     key_equivalent: bool,
 ) -> Bool {
+    if gpui::pause::suspended() {
+        return Bool::NO;
+    }
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.as_ref().lock();
 
@@ -4335,6 +4342,10 @@ extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_event: *mut Any
             return;
         }
         lock = window_state.lock();
+    }
+    if gpui::pause::suspended() && native_event_type != NSEventType::MouseExited {
+        lock.mouse_inside |= native_event_type == NSEventType::MouseEntered;
+        return;
     }
     let window_height = lock.content_size().height;
     match native_event_type {
@@ -4558,6 +4569,8 @@ extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_event: *mut Any
                 callback(key);
             }
             window_state.lock().event_callback = Some(callback);
+        } else if gpui::pause::suspended() {
+            pause::input_after_resume(&window_state, &lock, event);
         }
     }
 }
@@ -4990,6 +5003,9 @@ fn moved(window_state: &Rc<Mutex<MacWindowState>>) {
 // Update the window scale factor and drawable size, and call the resize callback if any.
 fn update_window_scale_factor(window_state: &Rc<Mutex<MacWindowState>>) {
     let mut lock = window_state.as_ref().lock();
+    if gpui::pause::suspended() {
+        return pause::hold_resize(window_state, &mut lock);
+    }
     let scale_factor = lock.scale_factor();
     let size = lock.content_size();
     let drawable_size = size.to_device_pixels(lock.render_scale(size));
@@ -5155,6 +5171,10 @@ fn ask_should_close(window_state: &Rc<Mutex<MacWindowState>>) -> bool {
         let should_close = callback();
         window_state.lock().should_close_callback = Some(callback);
         should_close
+    } else if gpui::pause::suspended() {
+        // The close handler itself is paused, and its answer decides.
+        gpui::pause::request_end(gpui::pause::PauseEnd::Close);
+        false
     } else {
         true
     }
@@ -5242,6 +5262,9 @@ extern "C" fn set_frame_size(this: &AnyObject, _: Sel, size: NSSize) {
 
     unsafe {
         let _: () = msg_send![super(this, class!(NSView)), setFrameSize: size];
+    }
+    if gpui::pause::suspended() {
+        return pause::hold_resize(&window_state, &mut lock);
     }
 
     let drawable_size = new_size.to_device_pixels(lock.render_scale(new_size));
@@ -6196,7 +6219,11 @@ fn send_native_drop(
     event: FileDropEvent,
     offer: gpui::DragOffer,
 ) -> NSDragOperation {
-    match send_file_drop_event(state, event, offer) {
+    let sent = send_file_drop_event(state, event, offer);
+    if gpui::pause::suspended() {
+        return NSDragOperation::None;
+    }
+    match sent {
         Some(Some(op)) => native_drag_operation(op),
         Some(None) if is_drag_from_this_window(this, info) => NSDragOperation::Move,
         Some(None) => NSDragOperation::Copy,
@@ -6357,6 +6384,19 @@ fn send_file_drop_event(
         }
         Some(result.drop_operation)
     } else {
+        let left = match file_drop_event {
+            FileDropEvent::Submit { .. } => FileDropEvent::Exited,
+            FileDropEvent::Entered { .. } | FileDropEvent::Pending { .. } => return None,
+            left => left,
+        };
+        if gpui::pause::suspended() {
+            lock.external_files_dragged = false;
+            pause::input_after_resume(
+                &window_state,
+                &lock,
+                PlatformInput::ExternalDrop(left, offer),
+            );
+        }
         None
     }
 }
@@ -6373,6 +6413,9 @@ fn with_input_handler<F, R>(window: &AnyObject, f: F) -> Option<R>
 where
     F: FnOnce(&mut PlatformInputHandler) -> R,
 {
+    if gpui::pause::suspended() {
+        return None;
+    }
     let window_state = unsafe { get_window_state(window) };
     let mut lock = window_state.as_ref().lock();
     if let Some(mut input_handler) = lock.input_handler.take() {

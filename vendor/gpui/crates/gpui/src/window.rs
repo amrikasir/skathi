@@ -20,17 +20,17 @@ use crate::{
     ImageId, InputHandler, InputPreference, IsZero, KeyBinding, KeyContext, KeyDownEvent, KeyEvent,
     Keystroke, KeystrokeEvent, LayoutId, LineLayoutIndex, Modifiers, ModifiersChangedEvent,
     MonochromeSprite, MouseButton, MouseEvent, MouseMoveEvent, MouseUpEvent, PaintedPath, Path,
-    Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow,
-    Point, PolychromeSprite, Priority, PromptButton, PromptLevel, Quad, Render, RenderGlyphParams,
-    RenderImage, RenderImageParams, RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR,
-    ScaledPixels, Scene, Shadow, SharedString, Size, SpriteAnimation, SpriteAnimationId,
-    StrikethroughStyle, Style, SubpixelSprite, Subscription, SystemWindowTab,
-    SystemWindowTabController, TabStopMap, Task, TextInputConfiguration, TextInputStateChange,
-    TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState, TileSource, TileWrite,
-    TransformationMatrix, Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance,
-    WindowBounds, WindowControls, WindowDecorations, WindowInsets, WindowOptions, WindowParams,
-    WindowTextSystem, WindowVisibility, blur_glyph_coverage, point, prelude::*, px, rems, size,
-    transparent_black,
+    PenAction, PenEvent, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput,
+    PlatformInputHandler, PlatformWindow, Point, PolychromeSprite, Priority, PromptButton,
+    PromptLevel, Quad, Render, RenderGlyphParams, RenderImage, RenderImageParams, RenderSvgParams,
+    Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, ScaledPixels, Scene, Shadow, SharedString, Size,
+    SpriteAnimation, SpriteAnimationId, StrikethroughStyle, Style, SubpixelSprite, Subscription,
+    SystemWindowTab, SystemWindowTabController, TabStopMap, Task, TextInputConfiguration,
+    TextInputStateChange, TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState,
+    TileSource, TileWrite, TransformationMatrix, Underline, UnderlineStyle, WindowAppearance,
+    WindowBackgroundAppearance, WindowBounds, WindowControls, WindowDecorations, WindowInsets,
+    WindowOptions, WindowParams, WindowTextSystem, WindowVisibility, blur_glyph_coverage, point,
+    prelude::*, px, rems, size, transparent_black,
 };
 pub use present_overlay::{VnPresent, VnPresentOverlay};
 pub use replay::VnPaintPatch;
@@ -2722,7 +2722,8 @@ fn report_bounds_changed(
     deferred: &Rc<Cell<bool>>,
     what: &'static str,
 ) {
-    let borrowed = cx.app.upgrade().is_some_and(|app| app.is_borrowed());
+    let borrowed =
+        crate::pause::suspended() || cx.app.upgrade().is_some_and(|app| app.is_borrowed());
     if !borrowed {
         handle
             .update(cx, |_, window, cx| window.bounds_changed(cx))
@@ -3030,6 +3031,17 @@ impl Window {
                 .detach();
             }
         }));
+        platform_window.on_should_close(Box::new({
+            let cx = cx.to_async();
+            let held = Rc::new(Cell::new(false));
+            move || {
+                !crate::pause::hold_close(&cx, &held, move |cx| {
+                    handle
+                        .update(cx, |_, window, _| window.remove_window())
+                        .ok();
+                })
+            }
+        }));
         platform_window.on_request_frame(Box::new({
             let mut cx = cx.to_async();
             let invalidator = invalidator.clone();
@@ -3042,7 +3054,19 @@ impl Window {
             let input_rate_tracker = input_rate_tracker.clone();
             let mut deferred_force_render = false;
             let mut frame_pacer = FramePacer::default();
+            let wake_held = Rc::new(Cell::new(false));
             move |request_frame_options| {
+                if crate::pause::suspended() {
+                    deferred_force_render |= request_frame_options.force_render;
+                    if !wake_held.replace(true) {
+                        let (wake_held, invalidator) = (wake_held.clone(), invalidator.clone());
+                        crate::pause::after_resume(&cx, move |_| {
+                            wake_held.set(false);
+                            invalidator.wake_platform();
+                        });
+                    }
+                    return;
+                }
                 #[cfg(feature = "profiler")]
                 let (_foreground_turn, window_id) = {
                     let foreground_turn = profiler::journal::foreground_turn();
@@ -3473,27 +3497,29 @@ impl Window {
             }
         }));
         platform_window.on_hover_status_change(Box::new({
-            let mut cx = cx.to_async();
+            let cx = cx.to_async();
             move |active| {
-                handle
-                    .update(&mut cx, |_, window, cx| {
-                        if window.pointer_control.driven() {
-                            return;
-                        }
-                        window.hovered.set(active);
-                        let was_inside = std::mem::replace(&mut window.pointer_inside, active);
-                        window
-                            .vn_effect_pointer
-                            .update(was_inside, active, false, cx);
-                        window.refresh();
-                    })
-                    .with_context(|| {
-                        format!(
-                            "handling hover status change for window {:?}",
-                            handle.window_id()
-                        )
-                    })
-                    .log_err();
+                crate::pause::deliver(&cx, move |cx| {
+                    handle
+                        .update(cx, |_, window, cx| {
+                            if window.pointer_control.driven() {
+                                return;
+                            }
+                            window.hovered.set(active);
+                            let was_inside = std::mem::replace(&mut window.pointer_inside, active);
+                            window
+                                .vn_effect_pointer
+                                .update(was_inside, active, false, cx);
+                            window.refresh();
+                        })
+                        .with_context(|| {
+                            format!(
+                                "handling hover status change for window {:?}",
+                                handle.window_id()
+                            )
+                        })
+                        .log_err();
+                })
             }
         }));
         platform_window.on_input({
@@ -3502,7 +3528,8 @@ impl Window {
             Box::new(move |event| {
                 if let PlatformInput::MouseUp(up) = &event
                     && up.click_count == 0
-                    && cx.app.upgrade().is_some_and(|app| app.is_borrowed())
+                    && (crate::pause::suspended()
+                        || cx.app.upgrade().is_some_and(|app| app.is_borrowed()))
                 {
                     // Capture can change synchronously while another window is updating the App.
                     let mut releases = deferred_releases.take();
@@ -3523,6 +3550,33 @@ impl Window {
                                 });
                             })
                             .detach();
+                    }
+                    return DispatchEventResult::default();
+                }
+                if crate::pause::suspended() {
+                    // What the app entered before the pause it has to leave after it.
+                    let left = match event {
+                        PlatformInput::MouseExited(_)
+                        | PlatformInput::Pen(PenEvent {
+                            action: PenAction::Up(_) | PenAction::Exited(_),
+                            ..
+                        })
+                        | PlatformInput::FileDrop(FileDropEvent::Exited | FileDropEvent::Ended)
+                        | PlatformInput::ExternalDrop(
+                            FileDropEvent::Exited | FileDropEvent::Ended,
+                            _,
+                        ) => Some(event),
+                        PlatformInput::ExternalDrop(FileDropEvent::Submit { .. }, offer) => {
+                            Some(PlatformInput::ExternalDrop(FileDropEvent::Exited, offer))
+                        }
+                        _ => None,
+                    };
+                    if let Some(left) = left {
+                        crate::pause::after_resume(&cx, move |cx| {
+                            handle
+                                .update(cx, |_, window, cx| window.dispatch_event(left, cx))
+                                .ok();
+                        });
                     }
                     return DispatchEventResult::default();
                 }
@@ -3554,6 +3608,9 @@ impl Window {
         platform_window.on_hit_test_window_control_at({
             let mut cx = cx.to_async();
             Box::new(move |position| {
+                if crate::pause::suspended() {
+                    return None;
+                }
                 handle
                     .update(&mut cx, |_, window, _cx| {
                         // WM_NCHITTEST precedes the next mouse-move and can run
@@ -11546,6 +11603,15 @@ impl Window {
                 self.vn_pen = Some(pen);
                 mouse
             }
+            // The platform cancels a press, which was the pen's if it is still down.
+            PlatformInput::MouseUp(MouseUpEvent { click_count: 0, .. })
+                if self.vn_pen.as_ref().is_some_and(|pen| pen.in_contact) =>
+            {
+                if let Some(pen) = &mut self.vn_pen {
+                    pen.in_contact = false;
+                }
+                event
+            }
             PlatformInput::MouseMove(_)
             | PlatformInput::MouseDown(_)
             | PlatformInput::MouseUp(_)
@@ -13072,7 +13138,22 @@ impl Window {
         f: impl Fn(&mut Window, &mut App) -> bool + 'static,
     ) {
         let mut cx = self.to_async(cx);
+        let handle = self.handle;
+        let f = Rc::new(f);
+        let held = Rc::new(Cell::new(false));
         self.platform_window.on_should_close(Box::new(move || {
+            let ask = f.clone();
+            if crate::pause::hold_close(&cx, &held, move |cx| {
+                handle
+                    .update(cx, |_, window, cx| {
+                        if ask(window, cx) {
+                            window.remove_window();
+                        }
+                    })
+                    .ok();
+            }) {
+                return false;
+            }
             cx.update(|window, cx| f(window, cx)).unwrap_or(true)
         }))
     }

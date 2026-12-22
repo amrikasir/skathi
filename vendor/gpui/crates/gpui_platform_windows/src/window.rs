@@ -109,11 +109,15 @@ pub struct WindowsWindowState {
 }
 
 pub(crate) struct WindowsWindowInner {
-    hwnd: HWND,
+    pub(crate) hwnd: HWND,
     pub(crate) document_drag:
         RefCell<Option<(crate::drag_source::DragData, Box<dyn FnOnce(DropOperation)>)>>,
     pub(crate) window_move_pending: Cell<bool>,
     pub(crate) size_move_loop: Cell<bool>,
+    /// A size change waits for the end of a debugger's pause.
+    pub(crate) size_held: Cell<bool>,
+    /// The window was minimized when a held size change could have reached the renderer.
+    pub(crate) renderer_size_stale: Cell<bool>,
     platform: Weak<WindowsPlatformInner>,
     pub(crate) destroyed: Cell<bool>,
     pub(crate) dialog_owner: Rc<crate::dialog::DialogOwner>,
@@ -443,6 +447,8 @@ impl WindowsWindowInner {
             document_drag: RefCell::new(None),
             window_move_pending: Cell::new(false),
             size_move_loop: Cell::new(false),
+            size_held: Cell::new(false),
+            renderer_size_stale: Cell::new(false),
             state,
             handle: context.handle,
             hide_title_bar: context.hide_title_bar,
@@ -1916,16 +1922,28 @@ impl accesskit::ActionHandler for A11yActionHandler {
 /// vue-native fork: the second field holds the paths `DragEnter` gave the app, which `Drop`
 /// compares with the ones the source hands out on drop.
 #[implement(IDropTarget)]
-struct WindowsDragDropHandler(pub Rc<WindowsWindowInner>, RefCell<SmallVec<[PathBuf; 2]>>);
+pub(crate) struct WindowsDragDropHandler(
+    pub Rc<WindowsWindowInner>,
+    pub(crate) RefCell<SmallVec<[PathBuf; 2]>>,
+);
 
 impl WindowsDragDropHandler {
-    fn dispatch(&self, event: FileDropEvent, offer: DragOffer) -> DropOperation {
+    pub(crate) fn dispatch(&self, event: FileDropEvent, offer: DragOffer) -> DropOperation {
+        let paused = gpui::pause::suspended();
         let Some(mut input) = self.0.state.callbacks.input.take() else {
+            if paused && matches!(event, FileDropEvent::Exited | FileDropEvent::Submit { .. }) {
+                self.0
+                    .input_after_resume(PlatformInput::ExternalDrop(FileDropEvent::Exited, offer));
+            }
             return DropOperation::None;
         };
         let allowed = offer.allowed;
         let result = input(PlatformInput::ExternalDrop(event, offer));
         self.0.state.callbacks.input.set(Some(input));
+        if paused {
+            // The app does not get the data, and a source may delete what it believes copied.
+            return DropOperation::None;
+        }
         result.drop_operation.unwrap_or(if allowed & 1 != 0 {
             DropOperation::Copy
         } else {
