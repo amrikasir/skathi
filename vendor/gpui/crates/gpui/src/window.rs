@@ -10531,7 +10531,7 @@ impl Window {
         &mut self,
         style: &Style,
         key: K,
-        reuse: fn(&mut K, &mut K) -> bool,
+        reuse: impl FnOnce(&mut K, &mut K) -> bool,
         measure: F,
     ) -> LayoutId
     where
@@ -10555,7 +10555,7 @@ impl Window {
         style: &Style,
         baseline: impl Fn(&K) -> Option<Pixels>,
         key: K,
-        reuse: fn(&mut K, &mut K) -> bool,
+        reuse: impl FnOnce(&mut K, &mut K) -> bool,
         measure: F,
     ) -> LayoutId
     where
