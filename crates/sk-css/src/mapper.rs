@@ -9790,6 +9790,14 @@ impl Extras {
     pub const CONTAIN_WIDTH: u8 = 1;
     pub const CONTAIN_HEIGHT: u8 = 2;
 
+    /// `overflow` is neither `visible` nor `clip`. Both axes compute alike.
+    pub fn is_scroll_container(&self, base: &StyleRefinement) -> bool {
+        !matches!(
+            overflow_keyword(base.overflow.y, self.overflow_y),
+            OverflowKeyword::Visible | OverflowKeyword::Clip
+        )
+    }
+
     /// The SVG filter `filter: url(#id)` names.
     pub fn filter_url(&self) -> Option<&Rc<str>> {
         self.filter_url.as_ref()?.as_ref()
