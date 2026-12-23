@@ -61,7 +61,7 @@ use parcel_selectors::parser::Component;
 pub use animator::{
     script_keyframes, strip_transitioned, AnimEvent, AnimEventKind, Animator, Attachment,
     BoxMotion, Moved, ScriptClock, ScriptFrame, ScriptKeyframeNotes, ScriptSample, ScriptTiming,
-    ScrollKey,
+    ScrollKey, Tween,
 };
 pub use corner_shape::to_css as corner_shape_css;
 pub use dynamic_range::{DynamicRangeLimit, CONSTRAINED_HEADROOM};
@@ -124,8 +124,8 @@ pub use rgb_space::{convert_rgb, from_linear, to_linear, RgbSpace};
 pub use spring::{Spring, SpringShape};
 pub use text_box::{FieldSizing, LayoutValue, TextBoxEdge, TextBoxMetrics, TextBoxTrim};
 pub use transition::{
-    covered, parse_easing, spec_for, Delay, Easing, LayoutTransition, StepPosition,
-    TransitionProperty, TransitionSpec, ANIMATABLE_COUNT,
+    covered, parse_easing, spec_for, uses_text_transition, Delay, Easing, LayoutTransition,
+    StepPosition, TransitionProperty, TransitionSpec, ANIMATABLE_COUNT,
 };
 pub use vars::{VarChanges, Vars};
 
