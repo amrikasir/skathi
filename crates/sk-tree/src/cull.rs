@@ -859,6 +859,7 @@ pub(crate) fn placeholder(
                 )
             });
     if !independent
+        || crate::inline::in_a_line(t, id, node)
         || HOT.with(|h| h.borrow().contains(&id))
         || PINNED.with(|p| p.borrow().contains(&id))
         || cs.extras.sticky == Some(true)

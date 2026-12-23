@@ -4,8 +4,8 @@ use crate::{
     HighlightStyle, Hitbox, HitboxBehavior, InspectorElementId, IntoElement, LayoutId,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Size, TextOverflow,
     TextRun, TextStyle, TextWrap, TooltipId, TruncateFrom, WhiteSpace, Window, WrappedLine,
-    WrappedLineLayout, line_baseline, register_tooltip_mouse_handlers, set_tooltip_on_window,
-    taffy::LeafBaseline,
+    WrappedLineLayout, line_baseline, point, px, register_tooltip_mouse_handlers,
+    set_tooltip_on_window, taffy::LeafBaseline, text_system::inline_layout::TextFragment,
 };
 use anyhow::Context as _;
 use itertools::Itertools;
@@ -705,8 +705,21 @@ fn baselines(
     })
 }
 
+/// The part of a text one line of a [`crate::Paragraph`] holds, in window coordinates.
+struct PlacedText {
+    /// The bytes of the text it shows; none for a hyphen.
+    range: Range<usize>,
+    origin: Point<Pixels>,
+    bounds: Bounds<Pixels>,
+    /// As wide as `bounds` and as tall as the line.
+    row: Bounds<Pixels>,
+    line: WrappedLine,
+}
+
 struct TextLayoutInner {
     len: usize,
+    /// The text's pieces, when a paragraph laid it out; `lines` is empty then.
+    placed: Option<(SharedString, Vec<PlacedText>)>,
     lines: SmallVec<[WrappedLine; 1]>,
     line_height: Pixels,
     wrap_width: Option<Pixels>,
@@ -955,6 +968,7 @@ impl TextMeasure {
         }
         if final_layout || element_state.0.borrow().is_none() {
             element_state.0.borrow_mut().replace(TextLayoutInner {
+                placed: None,
                 lines,
                 len,
                 line_height,
@@ -974,6 +988,7 @@ impl TextLayoutInner {
     fn clone_measurement(&self) -> Self {
         Self {
             len: self.len,
+            placed: None,
             lines: self
                 .lines
                 .iter()
@@ -1000,8 +1015,11 @@ impl TextLayout {
         text: SharedString,
         runs: Option<Vec<TextRun>>,
         window: &mut Window,
-        _: &mut App,
+        cx: &mut App,
     ) -> LayoutId {
+        if window.in_paragraph() {
+            return window.request_inline_text(self.clone(), text, runs, cx);
+        }
         let measure = self.measurement(text, runs, window);
         let text_system = window.text_system().clone();
         window.request_keyed_measure_with_baseline(
@@ -1075,11 +1093,74 @@ impl TextLayout {
         element_state.bounds = Some(bounds);
     }
 
-    pub(crate) fn fragment_boxes(&self, align: crate::TextAlign) -> Vec<Bounds<Pixels>> {
+    /// Takes the text's pieces from the paragraph that laid it out at `origin`.
+    pub(crate) fn place_in_paragraph(
+        &self,
+        fragments: &[TextFragment],
+        origin: Point<Pixels>,
+        text: &SharedString,
+        runs: &[TextRun],
+        line_height: Pixels,
+    ) {
+        let placed = fragments
+            .iter()
+            .map(|fragment| {
+                let shown = &text[fragment.range.clone()];
+                let (shown, range) = if shown.is_empty() {
+                    let end = fragment.range.end;
+                    ("-".into(), end.saturating_sub(1)..end)
+                } else if shown.len() == text.len() {
+                    (text.clone(), fragment.range.clone())
+                } else {
+                    (SharedString::new(shown), fragment.range.clone())
+                };
+                PlacedText {
+                    range: fragment.range.clone(),
+                    origin: fragment.origin + origin,
+                    bounds: fragment.bounds + origin,
+                    row: fragment.row + origin,
+                    line: WrappedLine {
+                        layout: fragment.layout.clone(),
+                        decoration_runs: crate::text_system::decoration_runs(runs, range),
+                        text: shown,
+                    },
+                }
+            })
+            .collect();
+        *self.0.borrow_mut() = Some(TextLayoutInner {
+            len: text.len(),
+            placed: Some((text.clone(), placed)),
+            lines: SmallVec::new(),
+            line_height,
+            wrap_width: None,
+            truncate_width: None,
+            indent: px(0.),
+            size: None,
+            bounds: None,
+            motion: None,
+        });
+    }
+
+    /// What the text covers of each line of the [`crate::Paragraph`] that laid it out, as tall as the
+    /// line; nothing outside a paragraph.
+    pub fn paragraph_rows(&self) -> Vec<Bounds<Pixels>> {
+        let state = self.0.borrow();
+        state
+            .as_ref()
+            .and_then(|state| state.placed.as_ref())
+            .map(|(_, placed)| placed.iter().map(|piece| piece.row).collect())
+            .unwrap_or_default()
+    }
+
+    /// The boxes of the text's lines in the window, each as tall as its font.
+    pub fn fragment_boxes(&self, align: crate::TextAlign) -> Vec<Bounds<Pixels>> {
         let state = self.0.borrow();
         let Some(state) = state.as_ref() else {
             return Vec::new();
         };
+        if let Some((_, placed)) = &state.placed {
+            return placed.iter().map(|piece| piece.bounds).collect();
+        }
         let Some(bounds) = state.bounds else {
             return Vec::new();
         };
@@ -1145,6 +1226,34 @@ impl TextLayout {
             .context("prepaint has not been performed")?;
 
         let line_height = element_state.line_height;
+        if let Some((_, placed)) = &element_state.placed {
+            for piece in placed {
+                let align = crate::TextAlign::Left;
+                if matches!(pass, TextPaintPass::All | TextPaintPass::Background) {
+                    piece
+                        .line
+                        .layout
+                        .unwrapped_layout
+                        .paint_background(
+                            piece.row.origin,
+                            piece.row.size.height,
+                            align,
+                            None,
+                            &piece.line.decoration_runs,
+                            window,
+                            cx,
+                        )
+                        .log_err();
+                }
+                if matches!(pass, TextPaintPass::All | TextPaintPass::Foreground) {
+                    piece
+                        .line
+                        .paint(piece.origin, line_height, align, None, window, cx)
+                        .log_err();
+                }
+            }
+            return Ok(());
+        }
         let mut line_origin = bounds.origin;
         let text_align = window.vn_text_style_unresolved().text_align;
         for line in &element_state.lines {
@@ -1247,6 +1356,9 @@ impl TextLayout {
         let bounds = element_state
             .bounds
             .expect("prepaint has not been performed");
+        if let Some((_, placed)) = &element_state.placed {
+            return placed_index(placed, element_state.line_height, position);
+        }
 
         if position.y < bounds.top() {
             return Err(0);
@@ -1282,6 +1394,18 @@ impl TextLayout {
             .bounds
             .expect("prepaint has not been performed");
         let line_height = element_state.line_height;
+        if let Some((_, placed)) = &element_state.placed {
+            let piece = placed
+                .iter()
+                .find(|piece| piece.range.contains(&index))
+                .or_else(|| placed.iter().rev().find(|piece| piece.range.end <= index))
+                .or(placed.first())?;
+            let at = index.clamp(piece.range.start, piece.range.end) - piece.range.start;
+            return Some(point(
+                piece.origin.x + piece.line.position_for_index(at, line_height)?.x,
+                piece.origin.y,
+            ));
+        }
 
         let mut line_origin = bounds.origin;
         let mut line_start_ix = 0;
@@ -1309,6 +1433,13 @@ impl TextLayout {
         let element_state = element_state
             .as_ref()
             .expect("measurement has not been performed");
+        if let Some((_, placed)) = &element_state.placed {
+            return placed
+                .iter()
+                .find(|piece| piece.range.contains(&index))
+                .or(placed.last())
+                .map(|piece| piece.line.layout.clone());
+        }
         let mut line_start_ix = 0;
 
         for line in &element_state.lines {
@@ -1355,21 +1486,28 @@ impl TextLayout {
 
     /// The text for this layout.
     pub fn text(&self) -> String {
-        self.0
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .lines
-            .iter()
-            .map(|s| &s.text)
-            .join("\n")
+        let state = self.0.borrow();
+        let state = state.as_ref().unwrap();
+        if let Some((text, _)) = &state.placed {
+            return text.to_string();
+        }
+        state.lines.iter().map(|s| &s.text).join("\n")
     }
 
     /// The text for this layout (with soft-wraps as newlines)
     pub fn wrapped_text(&self) -> String {
         let mut accumulator = String::new();
+        let state = self.0.borrow();
+        let state = state.as_ref().unwrap();
+        if let Some((_, placed)) = &state.placed {
+            return placed
+                .iter()
+                .filter(|piece| !piece.range.is_empty())
+                .map(|piece| piece.line.text.trim_end_matches('\n'))
+                .join("\n");
+        }
 
-        for wrapped in self.0.borrow().as_ref().unwrap().lines.iter() {
+        for wrapped in state.lines.iter() {
             let mut seen = 0;
             for boundary in wrapped.layout.wrap_boundaries.iter() {
                 let index = wrapped.layout.unwrapped_layout.runs[boundary.run_ix].glyphs
@@ -1386,6 +1524,33 @@ impl TextLayout {
         // Remove trailing newline
         accumulator.pop();
         accumulator
+    }
+}
+
+/// The byte at `position`, or the nearest one: on the nearest line, then the nearest piece of it.
+fn placed_index(
+    placed: &[PlacedText],
+    line_height: Pixels,
+    position: Point<Pixels>,
+) -> Result<usize, usize> {
+    let distance = |low: Pixels, high: Pixels, at: Pixels| (low - at).max(at - high).max(px(0.));
+    let nearest = placed
+        .iter()
+        .filter(|piece| !piece.range.is_empty())
+        .min_by_key(|piece| {
+            let row = piece.row;
+            (
+                distance(row.top(), row.bottom(), position.y),
+                distance(row.left(), row.right(), position.x),
+            )
+        });
+    let Some(piece) = nearest else {
+        return Err(0);
+    };
+    let within = point(position.x - piece.origin.x, line_height / 2.);
+    match piece.line.index_for_position(within, line_height) {
+        Ok(index) if piece.row.contains(&position) => Ok(piece.range.start + index),
+        Ok(index) | Err(index) => Err(piece.range.start + index),
     }
 }
 
